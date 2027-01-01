@@ -1,50 +1,32 @@
 """Support for the cloud_gps service."""
 import logging
-import time, datetime
-import requests
-import re
-import json
-import hashlib
-import urllib.parse
 
-from aiohttp.client_exceptions import ClientConnectorError
 from homeassistant.components.device_tracker.config_entry import TrackerEntity
 from homeassistant.helpers.device_registry import DeviceEntryType
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.core import callback
-from .helper import gcj02towgs84, wgs84togcj02, gcj02_to_bd09
-
 from homeassistant.const import (
-    CONF_NAME,
-    CONF_USERNAME,
-    CONF_PASSWORD,
-    CONF_CLIENT_ID,
     ATTR_GPS_ACCURACY,
     ATTR_LATITUDE,
     ATTR_LONGITUDE,
-    STATE_HOME,
-    STATE_NOT_HOME, 
-    MAJOR_VERSION, 
-    MINOR_VERSION,    
 )
 
+from .helper import wgs84togcj02, gcj02_to_bd09
 from .const import (
     COORDINATOR,
     DOMAIN,
     CONF_WEB_HOST,
-    UNDO_UPDATE_LISTENER,
     CONF_ATTR_SHOW,
-    MANUFACTURER,
-    CONF_PRIVATE_KEY,
     CONF_MAP_GCJ_LAT,
     CONF_MAP_GCJ_LNG,
     CONF_MAP_BD_LAT,
-    CONF_MAP_BD_LNG, 
+    CONF_MAP_BD_LNG,
     CONF_WITH_MAP_CARD,
 )
 
 PARALLEL_UPDATES = 1
 _LOGGER = logging.getLogger(__name__)
+
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     """Add cloud entities from a config_entry."""
@@ -52,19 +34,22 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     attr_show = config_entry.options.get(CONF_ATTR_SHOW, True)
     with_map_card = config_entry.options.get(CONF_WITH_MAP_CARD, "none")
     coordinator = hass.data[DOMAIN][config_entry.entry_id][COORDINATOR]
-    
-    for coordinatordata in coordinator.data:
-        _LOGGER.debug("coordinatordata")
-        _LOGGER.debug(coordinatordata)
-        async_add_entities([CloudGPSEntity(hass, webhost, coordinatordata, attr_show, with_map_card, coordinator)], False)
+
+    entities = [
+        CloudGPSEntity(hass, webhost, imei, attr_show, with_map_card, coordinator)
+        for imei in coordinator.data
+    ]
+    async_add_entities(entities, False)
 
 
 class CloudGPSEntity(RestoreEntity, TrackerEntity):
-    """Representation of a tracker condition with state restoration."""
+    """Representation of a tracker entity with state restoration."""
+
     _attr_has_entity_name = True
     _attr_name = None
     _attr_translation_key = "cloud_device_tracker"
-    
+    _attr_should_poll = False
+
     def __init__(self, hass, webhost, imei, attr_show, with_map_card, coordinator):
         self._hass = hass
         self._imei = imei
@@ -77,13 +62,13 @@ class CloudGPSEntity(RestoreEntity, TrackerEntity):
             "longitude": None,
             "latitude": None,
             "location_accuracy": 0,
-            "source_type": "gps"
+            "source_type": "gps",
         }
         self._attrs = {}
-        
-        # 立即尝试加载状态
+        self._state_restored = False
+
         self._load_state()
-        
+
     @property
     def unique_id(self):
         """Return a unique_id for this entity."""
@@ -92,23 +77,17 @@ class CloudGPSEntity(RestoreEntity, TrackerEntity):
     @property
     def device_info(self):
         """Return the device info."""
+        info = self.coordinator.data.get(self._imei, {})
+        deviceinfo = info.get("deviceinfo", {})
+        ident = self._unique_id or info.get("location_key") or self._imei
         return {
-            "identifiers": {(DOMAIN, self._unique_id)},
+            "identifiers": {(DOMAIN, ident)},
             "name": self._imei,
             "manufacturer": self._webhost,
             "entry_type": DeviceEntryType.SERVICE,
-            "model": self.coordinator.data.get(self._imei,{}).get("deviceinfo",{}).get("device_mode",""),
-            "sw_version": self.coordinator.data.get(self._imei,{}).get("deviceinfo",{}).get("sw_version",""),
+            "model": deviceinfo.get("device_model", ""),
+            "sw_version": deviceinfo.get("sw_version", ""),
         }
-    @property
-    def should_poll(self):
-        """Return the polling requirement of the entity."""
-        return True
-
-    # @property
-    # def available(self):
-        # """Return True if entity is available."""
-        # return self.trackerdata.last_update_success 
 
     @property
     def icon(self):
@@ -117,104 +96,97 @@ class CloudGPSEntity(RestoreEntity, TrackerEntity):
 
     @property
     def longitude(self):
-        return self._last_state['longitude']
-    
+        return self._last_state["longitude"]
+
     @property
-    def latitude(self):                
-        return self._last_state['latitude']
-        
+    def latitude(self):
+        return self._last_state["latitude"]
+
     @property
     def location_accuracy(self):
-        return self._last_state['location_accuracy']
-    
+        return self._last_state["location_accuracy"]
+
     @property
     def source_type(self):
-        return self._last_state['source_type']
+        return self._last_state["source_type"]
 
     @property
-    def state_attributes(self): 
-        attrs = super().state_attributes
-        attrs.update(self._attrs)
-        return attrs
-        
+    def extra_state_attributes(self):
+        return self._attrs
+
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Handle updated data from the coordinator."""
-        self.async_update()
+        """Handle updated data from the coordinator (supports immediate MQTT push)."""
+        self._load_state()
+        self.async_write_ha_state()
 
     async def async_added_to_hass(self):
-        """Connect to dispatcher and restore state."""
+        """Connect to coordinator and restore state."""
         await super().async_added_to_hass()
 
-        # 恢复之前保存的状态
         if (last_state := await self.async_get_last_state()) is not None:
-            # 仅当协调器尚未提供数据时才恢复状态
-            _LOGGER.debug("之前保存的状态: %s", last_state)
-            _LOGGER.debug("协调器提供的数据: %s", self.coordinator.data.get(self._imei))
-            if not self.coordinator.data.get(self._imei):
-                self._last_state['longitude'] = last_state.attributes.get(ATTR_LONGITUDE)
-                self._last_state['latitude'] = last_state.attributes.get(ATTR_LATITUDE)
-                self._last_state['location_accuracy'] = last_state.attributes.get(ATTR_GPS_ACCURACY, 0)
-                self._last_state['source_type'] = last_state.attributes.get("source_type", "gps")
-                self._attrs = {k: v for k, v in last_state.attributes.items() if k not in [ATTR_LONGITUDE, ATTR_LATITUDE, ATTR_GPS_ACCURACY, 'source_type']}
-                self._state_restored = True  # 标记已恢复状态
-                _LOGGER.debug("Restored state for %s: %s", self.entity_id, last_state)
-        
+            data = self.coordinator.data.get(self._imei)
+            has_valid_coord = bool(
+                data and (float(data.get("thislon") or 0.0) != 0.0 or float(data.get("thislat") or 0.0) != 0.0)
+            )
+            if not has_valid_coord:
+                self._last_state["longitude"] = last_state.attributes.get(ATTR_LONGITUDE)
+                self._last_state["latitude"] = last_state.attributes.get(ATTR_LATITUDE)
+                self._last_state["location_accuracy"] = last_state.attributes.get(ATTR_GPS_ACCURACY, 0)
+                self._last_state["source_type"] = last_state.attributes.get("source_type", "gps")
+                if not data:
+                    self._attrs = {
+                        k: v
+                        for k, v in last_state.attributes.items()
+                        if k not in (ATTR_LONGITUDE, ATTR_LATITUDE, ATTR_GPS_ACCURACY, "source_type")
+                    }
+                self._state_restored = True
+                _LOGGER.debug("Restored last coordinates for %s", self.entity_id)
+
         self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
+            self.coordinator.async_add_listener(self._handle_coordinator_update)
         )
-        
-        # 如果协调器有数据，立即加载状态
+
         if self.coordinator.data.get(self._imei):
             self._load_state()
             self.async_write_ha_state()
 
-    async def async_update(self):
-        """Update cloud entity."""
-        _LOGGER.debug("刷新device_tracker数据: %s %s %s", datetime.datetime.now(datetime.timezone.utc).astimezone().tzinfo, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), self.coordinator.data.get(self._imei) )
-        #await self.coordinator.async_request_refresh()
-        self._load_state()
-        self.async_write_ha_state()
-    
     def _load_state(self):
         data = self.coordinator.data.get(self._imei)
-        if data:
-            self._unique_id = data.get("location_key")
-            # 更新位置信息
-            self._last_state["longitude"] = data.get("thislon")
-            self._last_state["latitude"] = data.get("thislat")
-            self._last_state["location_accuracy"] = int(data.get("accuracy", 0))
-            self._last_state["source_type"] = data.get("source_type", "gps")
-            # 更新属性
-            attrs = {}
-            attrs["status"] = data.get("status", "unknown")
+        if not data:
+            _LOGGER.debug("%s has no new coordinator data, keeping last known state.", self._imei)
+            return
 
-            if data.get("imei"):
-                attrs["imei"] = data["imei"]
-            if self._with_map_card != "none" and self._with_map_card != None:
-                attrs["custom_ui_more_info"] = self._with_map_card
-            if self._attr_show == True:
-                attrslist = data["attrs"]
-                for key, value in attrslist.items():
-                    attrs[key] = value
-                if data["deviceinfo"].get("expiration"):
-                    attrs["expiration"] = data["deviceinfo"]["expiration"]
-                
-                gcjdata = wgs84togcj02(data["thislon"], data["thislat"])
+        self._unique_id = data.get("location_key")
+        lon = float(data.get("thislon") or 0.0)
+        lat = float(data.get("thislat") or 0.0)
+
+        if lon != 0.0 or lat != 0.0:
+            self._last_state["longitude"] = lon
+            self._last_state["latitude"] = lat
+        self._last_state["location_accuracy"] = int(float(data.get("accuracy") or 0))
+        self._last_state["source_type"] = data.get("source_type", "gps")
+
+        attrs = {"status": data.get("status", "unknown")}
+        if data.get("imei"):
+            attrs["imei"] = data["imei"]
+        if self._with_map_card not in ("none", None, ""):
+            attrs["custom_ui_more_info"] = self._with_map_card
+
+        if self._attr_show:
+            for key, value in data.get("attrs", {}).items():
+                attrs[key] = value
+            if data.get("deviceinfo", {}).get("expiration"):
+                attrs["expiration"] = data["deviceinfo"]["expiration"]
+
+            valid_lon = self._last_state["longitude"]
+            valid_lat = self._last_state["latitude"]
+            if valid_lon is not None and valid_lat is not None and (valid_lon != 0.0 or valid_lat != 0.0):
+                gcjdata = wgs84togcj02(valid_lon, valid_lat)
                 attrs[CONF_MAP_GCJ_LAT] = gcjdata[1]
                 attrs[CONF_MAP_GCJ_LNG] = gcjdata[0]
                 bddata = gcj02_to_bd09(gcjdata[0], gcjdata[1])
                 attrs[CONF_MAP_BD_LAT] = bddata[1]
                 attrs[CONF_MAP_BD_LNG] = bddata[0]
-                
-            self._attrs = attrs
-            
-        else:
-            # 保持最后的有效状态
-            _LOGGER.warning("%s Failed to obtain new coordinates, using last known state: %s", self._imei, self._last_state)
-            
-            # 如果是第一次加载，尝试从恢复的状态获取
-            if not hasattr(self, '_state_restored'):
-                _LOGGER.debug("No data available for %s, will try to restore state later", self._imei)
-                
 
+        self._attrs = attrs

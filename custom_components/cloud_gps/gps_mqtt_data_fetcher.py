@@ -4,7 +4,9 @@ import time
 import datetime
 import math
 import asyncio
+from datetime import timedelta
 import paho.mqtt.client as mqtt
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.util import slugify
 import homeassistant.util.dt as dt_util
@@ -12,10 +14,33 @@ import homeassistant.util.dt as dt_util
 _LOGGER = logging.getLogger(__name__)
 
 EARTH_RADIUS = 6378.137          # 地球半径（公里）
-MIN_DISTANCE_FOR_MOVEMENT = 50   # 判定移动的最小距离阈值（米）
-MIN_SPEED_FOR_MOVEMENT = 1.0     # 判定移动的最小速度阈值（km/h）
+MIN_DISTANCE_FOR_MOVEMENT = 50   # 常规移动最小距离阈值（米）
+MIN_SPEED_FOR_MOVEMENT = 1.0     # 判定移动最小速度阈值（km/h）
 MAX_PLAUSIBLE_SPEED_KMH = 300.0  # 过滤 GPS 飞点的最大合理速度（km/h）
-PERSIST_DELAY_SECONDS = 60       # 持久化防抖间隔（秒），减少磁盘写入
+PERSIST_DELAY_SECONDS = 60       # 持久化防抖间隔（秒）
+
+OFFLINE_CHECK_INTERVAL = 60      # 心跳超时巡检周期（秒）
+OFFLINE_TIMEOUT_ACTIVE = 300     # 活跃状态（ACC 开 / 震动 / 行驶）超时阈值（秒）
+OFFLINE_TIMEOUT_IDLE = 4200      # 静止停车状态超时阈值（秒，匹配 Lua 3600s 心跳）
+CFG_SYNC_COOLDOWN_SEC = 60       # 欠压阈值自动重发冷却间隔（秒）
+
+
+def normalize_lv_config(cutoff_v: float, recover_v: float = 0.0, flymode: bool = False) -> dict:
+    """将 HA 中的伏特（V）配置标准化为 780EG 所需的毫伏（mV）字典"""
+    cutoff_val = max(0.0, float(cutoff_v or 0.0))
+    recover_val = max(0.0, float(recover_v or 0.0))
+    fly_flag = 1 if flymode else 0
+
+    if cutoff_val <= 0.0:
+        return {"lv_cut": 0, "lv_rec": 0, "lv_fly": fly_flag}
+
+    cutoff_mv = int(round(cutoff_val * 1000))
+    if recover_val <= cutoff_val:
+        recover_mv = cutoff_mv + max(500, int(round(cutoff_mv * 0.05)))
+    else:
+        recover_mv = int(round(recover_val * 1000))
+
+    return {"lv_cut": cutoff_mv, "lv_rec": recover_mv, "lv_fly": fly_flag}
 
 
 class DateTimeEncoder(json.JSONEncoder):
@@ -118,7 +143,7 @@ class SimpleMQTTManager:
                 self.mqtt_client.username_pw_set(self.mqtt_username, self.mqtt_password)
             if self.use_ssl:
                 self.mqtt_client.tls_set()
-                self.mqtt_client.tls_insecure_set(True)  # 巴法云等需要跳过证书验证
+                self.mqtt_client.tls_insecure_set(True)
 
             self.mqtt_client.on_connect = self._on_connect
             self.mqtt_client.on_disconnect = self._on_disconnect
@@ -312,15 +337,40 @@ class SimpleMQTTManager:
 
 
 class DataFetcher:
-    """处理 MQTT 数据并维护设备状态"""
+    """处理 MQTT 数据、维护设备状态、超时离线检测及动态欠压阈值同步"""
 
-    def __init__(self, hass, mqtt_manager, device_imei, location_key):
+    def __init__(
+        self,
+        hass,
+        mqtt_manager,
+        device_imei,
+        location_key,
+        lv_config=None,
+        active_timeout: int = OFFLINE_TIMEOUT_ACTIVE,
+        idle_timeout: int = OFFLINE_TIMEOUT_IDLE,
+        check_interval: int = OFFLINE_CHECK_INTERVAL,
+    ):
         self.hass = hass
         self.location_key = location_key
         self.device_imei = [device_imei] if isinstance(device_imei, str) else list(device_imei)
 
         self.mqtt_manager = mqtt_manager
         self.mqtt_manager.set_message_callback(self._handle_mqtt_message)
+
+        if lv_config is not None:
+            self._target_lv_cfg = normalize_lv_config(
+                lv_config.get("cutoff_v", 0.0),
+                lv_config.get("recover_v", 0.0),
+                lv_config.get("flymode", False),
+            )
+        else:
+            self._target_lv_cfg = None
+
+        self._last_cfg_sync_ts = {}
+        self._active_timeout = active_timeout
+        self._idle_timeout = idle_timeout
+        self._check_interval = check_interval
+        self._unsub_offline_check = None
 
         self.state_history = {}
         self.deviceinfo = {}
@@ -342,6 +392,141 @@ class DataFetcher:
         self._load_lock = asyncio.Lock()
 
         self.hass.async_create_task(self._load_persisted_data())
+        self._start_offline_watchdog()
+
+    def _start_offline_watchdog(self):
+        if self._unsub_offline_check is not None:
+            return
+        self._unsub_offline_check = async_track_time_interval(
+            self.hass,
+            self._async_check_offline_timeouts,
+            timedelta(seconds=self._check_interval),
+        )
+        _LOGGER.debug(
+            "Started offline watchdog (interval=%ss, active=%ss, idle=%ss).",
+            self._check_interval,
+            self._active_timeout,
+            self._idle_timeout,
+        )
+
+    async def async_stop(self):
+        """卸载集成或 HA 关闭时停止巡检并立即落盘"""
+        self._stopped = True
+        if self._unsub_offline_check is not None:
+            self._unsub_offline_check()
+            self._unsub_offline_check = None
+        await self._persist_data()
+        _LOGGER.debug("DataFetcher stopped and state persisted.")
+
+    async def async_sync_lv_config(self, imei: str | None = None, force: bool = False) -> bool:
+        """向 780EG 下发欠压保护配置指令 set_cfg"""
+        if self._stopped or self._target_lv_cfg is None:
+            return False
+        if not self.mqtt_manager.is_connected():
+            _LOGGER.debug("MQTT not connected, skip set_cfg sync.")
+            return False
+
+        key = imei or "__all__"
+        now_ts = time.monotonic()
+        last_ts = self._last_cfg_sync_ts.get(key, 0.0)
+        if not force and (now_ts - last_ts) < CFG_SYNC_COOLDOWN_SEC:
+            return False
+
+        self._last_cfg_sync_ts[key] = now_ts
+        cmd_payload = {
+            "cmd": "set_cfg",
+            "lv_cut": self._target_lv_cfg["lv_cut"],
+            "lv_rec": self._target_lv_cfg["lv_rec"],
+            "lv_fly": self._target_lv_cfg["lv_fly"],
+        }
+        command_topic = self.mqtt_manager.get_command_topic()
+        _LOGGER.info("Syncing LV config to %s via %s: %s", key, command_topic, cmd_payload)
+        return await self.mqtt_manager.publish(cmd_payload, topic=command_topic)
+
+    def _is_lv_cfg_matched(self, state: dict) -> bool:
+        if self._target_lv_cfg is None:
+            return True
+        dev_cut = state.get("lv_cut")
+        dev_rec = state.get("lv_rec")
+        dev_fly = state.get("lv_fly")
+        if dev_cut is None or dev_rec is None or dev_fly is None:
+            return False
+        try:
+            return (
+                int(dev_cut) == self._target_lv_cfg["lv_cut"]
+                and int(dev_rec) == self._target_lv_cfg["lv_rec"]
+                and int(dev_fly) == self._target_lv_cfg["lv_fly"]
+            )
+        except (ValueError, TypeError):
+            return False
+
+    def _get_lv_sync_status(self, state: dict) -> str:
+        if self._target_lv_cfg is None:
+            return "未配置"
+        if self._is_lv_cfg_matched(state):
+            return "已关闭(已同步)" if self._target_lv_cfg["lv_cut"] == 0 else "已同步"
+        if state.get("lv_cut") is None:
+            return "待同步"
+        return "不一致(待同步)"
+
+    def _get_timeout_for_state(self, state: dict) -> int:
+        is_active = (
+            state.get("acc", 1) == 0
+            or state.get("s", 0) == 1
+            or state.get("runorstop") == "运动"
+        )
+        return self._active_timeout if is_active else self._idle_timeout
+
+    async def _async_check_offline_timeouts(self, _now=None):
+        """服务端心跳超时兜底检测（兼容无标准 LWT 的平台如巴法云）"""
+        if self._stopped or not self._persisted_data_loaded:
+            return
+        if not self.mqtt_manager.is_connected():
+            _LOGGER.debug("MQTT broker not connected, skipping device heartbeat timeout check.")
+            return
+
+        now_utc = dt_util.utcnow()
+        any_changed = False
+
+        for imei in self.device_imei:
+            state = self.state_history.get(imei)
+            if not state or state.get("ol", 1) == 0:
+                continue
+
+            last_update = state.get("lastupdate")
+            if not isinstance(last_update, datetime.datetime):
+                continue
+            if last_update.tzinfo is None:
+                last_update = last_update.replace(tzinfo=datetime.timezone.utc)
+
+            elapsed = (now_utc - last_update).total_seconds()
+            timeout_limit = self._get_timeout_for_state(state)
+
+            if elapsed >= timeout_limit:
+                reason = "欠压休眠" if state.get("slp") == 2 else "心跳超时"
+                _LOGGER.warning(
+                    "Device %s timed out (%.0fs since last update, limit=%ss). Marking offline (%s).",
+                    imei,
+                    elapsed,
+                    timeout_limit,
+                    reason,
+                )
+                state["ol"] = 0
+                state["old_ol"] = 0
+                state["offline_reason"] = reason
+                state["lastofflinetime"] = now_utc
+                state["speed"] = 0.0
+                if state.get("runorstop") == "运动":
+                    state["runorstop"] = "停止"
+                    state["laststoptime"] = dt_util.as_timestamp(now_utc)
+
+                any_changed = True
+                new_device_data = self._build_device_data(imei, state)
+                if self._coordinator_update_callback:
+                    await self._coordinator_update_callback(imei, new_device_data)
+
+        if any_changed:
+            self._schedule_persist_data()
 
     def set_coordinator_update_callback(self, callback):
         self._coordinator_update_callback = callback
@@ -358,6 +543,12 @@ class DataFetcher:
             "csq": 0,
             "f": 0,
             "ol": 1,
+            "slp": 0,
+            "lv": 0,
+            "lv_cut": None,
+            "lv_rec": None,
+            "lv_fly": None,
+            "offline_reason": "正常",
             "m": 0,
             "In1": 0,
             "In2": 0,
@@ -385,7 +576,6 @@ class DataFetcher:
 
             _LOGGER.debug("Processing MQTT message on topic %s: %s", topic, payload)
 
-            # 若 payload 含 imei 且在监控列表中，则精准分发；否则分发给已配置设备
             payload_imei = payload.get("imei")
             if payload_imei and payload_imei in self.device_imei:
                 target_imeis = [payload_imei]
@@ -407,7 +597,6 @@ class DataFetcher:
             parsed = dt_util.parse_datetime(value)
             if parsed:
                 if parsed.tzinfo is None:
-                    # 兼容旧固件无时区本地时间串，按 HA 本地时区解析而非强行当 UTC
                     parsed = parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
                 return dt_util.as_utc(parsed)
             _LOGGER.warning("Failed to parse datetime string '%s', using utcnow.", value)
@@ -428,6 +617,9 @@ class DataFetcher:
 
         has_gps = isinstance(payload.get("gps"), dict)
         is_manual_locate = bool(payload.get("dw"))
+        is_turn_point = bool(payload.get("tp"))
+        is_lwt_offline = (payload.get("ol") == 0)
+        is_cmd_ack = ("cmd" in payload and "res" in payload)
 
         # 1. 合并本包字段
         for key, value in payload.items():
@@ -443,108 +635,128 @@ class DataFetcher:
                         state["lbs"][lbs_key] = lbs_value
             elif key == "t":
                 state["t"] = self._parse_device_time(value)
-            elif key != "dw" and value is not None:
+            elif key not in ("dw", "tp", "cmd", "res") and value is not None:
                 state[key] = value
 
-        # 2. 坐标、里程与运动状态计算
+        # 2. 区分欠压休眠、LWT 离线与常规业务包
+        if is_lwt_offline:
+            state["ol"] = 0
+            state["offline_reason"] = "欠压休眠" if state.get("slp") == 2 else "遗嘱离线"
+            state["speed"] = 0.0
+            state["runorstop"] = "停止"
+        else:
+            state["ol"] = 1
+            state["offline_reason"] = "正常"
+            state["lastupdate"] = now_utc
+
+            # 检查欠压配置一致性，不一致或上线同步时自动补发 set_cfg
+            if self._target_lv_cfg is not None:
+                reported_cfg = any(k in payload for k in ("lv_cut", "lv_rec", "lv_fly"))
+                if (reported_cfg and not self._is_lv_cfg_matched(state)) or (
+                    payload.get("ol") == 1 and not is_cmd_ack and not self._is_lv_cfg_matched(state)
+                ):
+                    self.hass.async_create_task(self.async_sync_lv_config(imei=imei, force=False))
+
+        # 3. 坐标、里程与运动状态计算
         shake_val = state.get("s", 0)
         acc_val = state.get("acc", 1)
         is_active = (shake_val == 1) or (acc_val == 0)
 
-        if has_gps:
-            latitude = float(state["gps"].get("lat", 0.0))
-            longitude = float(state["gps"].get("lng", 0.0))
-            speed = float(state["gps"].get("speed", 0.0))
-            course = float(state["gps"].get("course", 0.0))
-            gps_valid = (latitude != 0.0 or longitude != 0.0)
+        if not is_lwt_offline:
+            if has_gps:
+                latitude = float(state["gps"].get("lat", 0.0))
+                longitude = float(state["gps"].get("lng", 0.0))
+                speed = float(state["gps"].get("speed", 0.0))
+                course = float(state["gps"].get("course", 0.0))
+                gps_valid = (latitude != 0.0 or longitude != 0.0)
 
-            last_lat = float(state.get("latitude", 0.0))
-            last_lng = float(state.get("longitude", 0.0))
-            has_last_pos = (last_lat != 0.0 or last_lng != 0.0)
+                last_lat = float(state.get("latitude", 0.0))
+                last_lng = float(state.get("longitude", 0.0))
+                has_last_pos = (last_lat != 0.0 or last_lng != 0.0)
 
-            if gps_valid:
-                state["course"] = course
-                if not has_last_pos:
-                    # 首次获得有效 GPS：直接落地，避免死锁且不计入里程
-                    state["latitude"] = latitude
-                    state["longitude"] = longitude
-                    state["server_distance"] = 0.0
-                    state["last_gps_ts"] = now_ts
-                    state["speed"] = speed if is_active else 0.0
-                    state["runorstop"] = "运动" if (is_active and speed >= MIN_SPEED_FOR_MOVEMENT) else "停止"
-                else:
-                    dist_m = self.get_distance(latitude, longitude, last_lat, last_lng)
-                    state["server_distance"] = round(dist_m, 2)
-
-                    # 异常飞点过滤（根据时间差计算等效速度）
-                    last_gps_ts = state.get("last_gps_ts")
-                    dt_sec = max(1.0, now_ts - last_gps_ts) if last_gps_ts else 15.0
-                    implied_kmh = (dist_m / dt_sec) * 3.6
-                    is_plausible = (dist_m <= 200.0) or (implied_kmh <= MAX_PLAUSIBLE_SPEED_KMH)
-
-                    if not is_plausible:
-                        _LOGGER.warning(
-                            "Device %s ignored GPS jump: %.1fm in %.1fs (%.1f km/h)",
-                            imei, dist_m, dt_sec, implied_kmh
-                        )
+                if gps_valid:
+                    state["course"] = course
+                    if not has_last_pos:
+                        state["latitude"] = latitude
+                        state["longitude"] = longitude
+                        state["server_distance"] = 0.0
+                        state["last_gps_ts"] = now_ts
+                        state["speed"] = speed if is_active else 0.0
+                        state["runorstop"] = "运动" if (is_active and speed >= MIN_SPEED_FOR_MOVEMENT) else "停止"
                     else:
-                        if not is_active:
-                            # 已熄火且静止（如停车尾点或手动 dw）：允许修正停车坐标，但标记为停止
-                            if is_manual_locate or dist_m >= 10.0:
-                                state["latitude"] = latitude
-                                state["longitude"] = longitude
-                                if dist_m >= MIN_DISTANCE_FOR_MOVEMENT and not is_manual_locate:
-                                    state["totalkm"] += dist_m / 1000.0
-                            state["speed"] = 0.0
-                            state["runorstop"] = "停止"
+                        dist_m = self.get_distance(latitude, longitude, last_lat, last_lng)
+                        state["server_distance"] = round(dist_m, 2)
+
+                        last_gps_ts = state.get("last_gps_ts")
+                        dt_sec = max(1.0, now_ts - last_gps_ts) if last_gps_ts else 15.0
+                        implied_kmh = (dist_m / dt_sec) * 3.6
+                        is_plausible = (dist_m <= 200.0) or (implied_kmh <= MAX_PLAUSIBLE_SPEED_KMH)
+
+                        if not is_plausible:
+                            _LOGGER.warning(
+                                "Device %s ignored GPS jump: %.1fm in %.1fs (%.1f km/h)",
+                                imei,
+                                dist_m,
+                                dt_sec,
+                                implied_kmh,
+                            )
                         else:
-                            # 活跃状态（ACC 开或震动）
-                            if dist_m > MIN_DISTANCE_FOR_MOVEMENT:
-                                state["latitude"] = latitude
-                                state["longitude"] = longitude
-                                state["totalkm"] += dist_m / 1000.0
-                                state["speed"] = speed
-                                state["runorstop"] = "运动"
-                                _LOGGER.debug(
-                                    "Device %s moved %.2fm, total %.2fkm",
-                                    imei, dist_m, state["totalkm"]
-                                )
-                            elif speed >= MIN_SPEED_FOR_MOVEMENT:
-                                state["speed"] = speed
-                                if speed >= 3.0:
-                                    state["runorstop"] = "运动"
-                            else:
-                                # 活跃但原地怠速/等红灯
+                            if not is_active:
+                                if is_manual_locate or dist_m >= 10.0:
+                                    state["latitude"] = latitude
+                                    state["longitude"] = longitude
+                                    if dist_m >= MIN_DISTANCE_FOR_MOVEMENT and not is_manual_locate:
+                                        state["totalkm"] += dist_m / 1000.0
                                 state["speed"] = 0.0
                                 state["runorstop"] = "停止"
+                            else:
+                                min_move = 15.0 if is_turn_point else MIN_DISTANCE_FOR_MOVEMENT
+                                if dist_m > min_move:
+                                    state["latitude"] = latitude
+                                    state["longitude"] = longitude
+                                    state["totalkm"] += dist_m / 1000.0
+                                    state["speed"] = speed
+                                    state["runorstop"] = "运动"
+                                elif speed >= MIN_SPEED_FOR_MOVEMENT:
+                                    state["speed"] = speed
+                                    if speed >= 3.0:
+                                        state["runorstop"] = "运动"
+                                else:
+                                    state["speed"] = 0.0
+                                    state["runorstop"] = "停止"
 
-                        state["last_gps_ts"] = now_ts
-        else:
-            # 无 GPS 的纯状态包：熄火且静止时立即结束“行驶”状态，避免卡死
-            if not is_active:
+                            state["last_gps_ts"] = now_ts
+            elif not is_active and not is_cmd_ack:
                 state["runorstop"] = "停止"
                 state["speed"] = 0.0
 
-        # 3. 检测运动/停止状态跳变（使用更新后的最新状态对比）
+        # 4. 运动/停止状态跳变
         new_runorstop = state.get("runorstop", "停止")
         if prev_runorstop == "运动" and new_runorstop == "停止":
             state["laststoptime"] = now_ts
-            _LOGGER.debug("Device %s transitioned to STOPPED at %s", imei, now_utc)
         elif prev_runorstop == "停止" and new_runorstop == "运动":
             state["lastruntime"] = now_ts
-            _LOGGER.debug("Device %s transitioned to RUN at %s", imei, now_utc)
 
-        # 4. 检测在线/离线状态跳变
+        # 5. 在线/离线状态跳变
         current_ol = state.get("ol", 1)
         old_ol = state.get("old_ol", current_ol)
         if current_ol == 1 and old_ol == 0:
             state["lastonlinetime"] = now_utc
             state["old_ol"] = 1
+            _LOGGER.info("Device %s came back online at %s", imei, now_utc)
         elif current_ol == 0 and old_ol == 1:
             state["lastofflinetime"] = now_utc
             state["old_ol"] = 0
+            _LOGGER.warning("Device %s went offline (%s) at %s", imei, state.get("offline_reason"), now_utc)
 
-        state["lastupdate"] = now_utc
+        if is_cmd_ack and payload.get("cmd") == "set_cfg":
+            _LOGGER.info(
+                "Device %s confirmed LV cfg: cut=%s rec=%s fly=%s",
+                imei,
+                state.get("lv_cut"),
+                state.get("lv_rec"),
+                state.get("lv_fly"),
+            )
 
         new_device_data = self._build_device_data(imei, state)
 
@@ -553,24 +765,28 @@ class DataFetcher:
         else:
             _LOGGER.warning("No coordinator update callback registered for %s.", imei)
 
-        # 延迟合并写盘，降低 IO 损耗
         self._schedule_persist_data()
 
     def _build_device_data(self, imei: str, state: dict) -> dict:
-        """统一构建推送与轮询的设备数据结构，消除重复逻辑"""
         runorstop = state.get("runorstop", "停止")
         ol = state.get("ol", 1)
         s = state.get("s", 0)
         acc_raw = state.get("acc", 1)
+        slp = state.get("slp", 0)
 
         onlinestatus = "在线" if ol == 1 else "离线"
         shake = "震动" if s == 1 else "静止"
         acc = "车辆启动" if acc_raw == 0 else "车辆熄火"
         gps_fix = "gps已定位" if state.get("f", 0) == 1 else "gps未定位"
 
-        # 离线优先级最高，防止被旧的震动/ACC状态覆盖
+        sleep_map = {0: "正常唤醒", 1: "停车休眠", 2: "欠压保护休眠"}
+        sleep_mode_str = sleep_map.get(slp, "正常唤醒")
+        low_voltage_str = "电瓶欠压" if state.get("lv", 0) == 1 else "正常"
+
         if ol == 0:
             status = "离线"
+        elif slp == 2:
+            status = "欠压休眠"
         elif runorstop == "运动":
             status = "行驶"
         elif acc_raw == 0:
@@ -598,6 +814,15 @@ class DataFetcher:
             else ""
         )
 
+        target_cut = round(self._target_lv_cfg["lv_cut"] / 1000.0, 2) if self._target_lv_cfg else 0.0
+        target_rec = round(self._target_lv_cfg["lv_rec"] / 1000.0, 2) if self._target_lv_cfg else 0.0
+        target_fly = bool(self._target_lv_cfg["lv_fly"]) if self._target_lv_cfg else False
+
+        dev_cut_raw = state.get("lv_cut")
+        dev_rec_raw = state.get("lv_rec")
+        dev_cut = round(float(dev_cut_raw) / 1000.0, 2) if dev_cut_raw is not None else None
+        dev_rec = round(float(dev_rec_raw) / 1000.0, 2) if dev_rec_raw is not None else None
+
         return {
             "location_key": str(self.location_key),
             "imei": imei,
@@ -610,7 +835,7 @@ class DataFetcher:
             "status": status,
             "deviceinfo": {
                 "device_model": "MQTT GPS Tracker",
-                "sw_version": "1.1",
+                "sw_version": "1.3",
                 "tid": imei,
             },
             "attrs": {
@@ -623,6 +848,14 @@ class DataFetcher:
                 "lbsmap": lbs_map,
                 "acc": acc,
                 "powbatteryvoltage": round(float(state.get("adc", 0)) / 1000.0, 2),
+                "low_voltage": low_voltage_str,
+                "low_volt_cutoff": target_cut,
+                "low_volt_recover": target_rec,
+                "device_low_volt_cutoff": dev_cut,
+                "device_low_volt_recover": dev_rec,
+                "lv_flymode": target_fly,
+                "lv_sync_status": self._get_lv_sync_status(state),
+                "sleep_mode": sleep_mode_str,
                 "csq": int(state.get("csq", 0)),
                 "status": status,
                 "shake": shake,
@@ -630,6 +863,7 @@ class DataFetcher:
                 "In2": state.get("In2", 0),
                 "gpsisfix": gps_fix,
                 "onlinestatus": onlinestatus,
+                "offline_reason": state.get("offline_reason", "正常"),
                 "parkingtime": parking_time_str,
                 "laststoptime": self.to_date_time_string(state.get("laststoptime")),
                 "lastruntime": self.to_date_time_string(state.get("lastruntime")),
@@ -651,6 +885,10 @@ class DataFetcher:
         self.trackerdata = {}
         now_str = self.to_date_time_string(dt_util.utcnow())
 
+        target_cut = round(self._target_lv_cfg["lv_cut"] / 1000.0, 2) if self._target_lv_cfg else 0.0
+        target_rec = round(self._target_lv_cfg["lv_rec"] / 1000.0, 2) if self._target_lv_cfg else 0.0
+        target_fly = bool(self._target_lv_cfg["lv_fly"]) if self._target_lv_cfg else False
+
         for imei in self.device_imei:
             device_state = self.state_history.get(imei)
             if not device_state:
@@ -666,7 +904,7 @@ class DataFetcher:
                     "status": "未知/离线",
                     "deviceinfo": {
                         "device_model": "MQTT GPS Tracker",
-                        "sw_version": "1.1",
+                        "sw_version": "1.3",
                         "tid": imei,
                     },
                     "attrs": {
@@ -679,6 +917,14 @@ class DataFetcher:
                         "lbsmap": "",
                         "acc": "未知",
                         "powbatteryvoltage": 0.0,
+                        "low_voltage": "未知",
+                        "low_volt_cutoff": target_cut,
+                        "low_volt_recover": target_rec,
+                        "device_low_volt_cutoff": None,
+                        "device_low_volt_recover": None,
+                        "lv_flymode": target_fly,
+                        "lv_sync_status": "待同步" if self._target_lv_cfg is not None else "未配置",
+                        "sleep_mode": "未知",
                         "csq": 0,
                         "status": "未知/离线",
                         "shake": "未知",
@@ -686,6 +932,7 @@ class DataFetcher:
                         "In2": 0,
                         "gpsisfix": "未知",
                         "onlinestatus": "离线",
+                        "offline_reason": "未上报",
                         "parkingtime": "未知",
                         "laststoptime": "未知",
                         "lastruntime": "未知",
@@ -706,7 +953,6 @@ class DataFetcher:
         return self.trackerdata
 
     async def _load_persisted_data(self):
-        """加锁异步加载持久化数据，防止与早期 MQTT 消息竞态覆盖"""
         async with self._load_lock:
             if self._persisted_data_loaded:
                 return
@@ -733,7 +979,16 @@ class DataFetcher:
                     state.setdefault("gps", {"lat": 0.0, "lng": 0.0, "speed": 0.0, "course": 0.0, "accuracy": 0})
                     state.setdefault("lbs", {"lat": 0.0, "lng": 0.0})
                     state.setdefault("In2", 0)
+                    state.setdefault("slp", 0)
+                    state.setdefault("lv", 0)
+                    state.setdefault("lv_cut", None)
+                    state.setdefault("lv_rec", None)
+                    state.setdefault("lv_fly", None)
                     state.setdefault("old_ol", state.get("ol", 1))
+                    state.setdefault(
+                        "offline_reason",
+                        "正常" if state.get("ol", 1) == 1 else ("欠压休眠" if state.get("slp") == 2 else "心跳超时"),
+                    )
 
                 self.state_history = loaded_history
                 _LOGGER.debug("Loaded persisted GPS state for %d devices.", len(self.state_history))
@@ -747,18 +1002,15 @@ class DataFetcher:
         return {"state_history": self.state_history}
 
     def _schedule_persist_data(self):
-        """延迟防抖保存，避免行驶中每 15 秒写一次盘"""
         self._store.async_delay_save(self._get_data_to_save, PERSIST_DELAY_SECONDS)
 
     async def _persist_data(self):
-        """立即持久化（可在卸载/关闭集成时调用）"""
         try:
             await self._store.async_save(self._get_data_to_save())
         except Exception as e:
             _LOGGER.error("Error saving persisted data: %s", e)
 
     def get_distance(self, lat1, lng1, lat2, lng2):
-        """计算两点间距离（米）"""
         rad_lat1 = math.radians(lat1)
         rad_lat2 = math.radians(lat2)
         a = rad_lat1 - rad_lat2

@@ -1,458 +1,632 @@
 {
-    "config": {
+  "config": {
+    "title": "Cloud GPS",
+    "step": {
+      "user": {
         "title": "Cloud GPS",
-        "step": {
-            "user": {
-                "title": "Cloud GPS",
-                "description": "After configuration, please enter the options to enable related devices. If you need help with configuration, please see here: https://github.com/dscao/cloud_gps",
-                "data": {
-                    "name": "Name",
-					"username": "Username",
-                    "password": "Password",
-                    "webhost": "Server"
-                }
-            }
-        },
-        "error": {
-            "communication": "Username and password may be invalid, please check."
-        },
-        "abort": {
-            "single_instance_allowed": "Only a single configuration is allowed.",
-            "already_configured": "Do not reconfigure."
+        "description": "After configuration, please enter the options to enable related devices. If you need help with configuration, please see here: https://github.com/dscao/cloud_gps",
+        "data": {
+          "name": "Name",
+          "username": "Username",
+          "password": "Password",
+          "webhost": "Server"
         }
+      }
     },
-	"options": {
-        "step": {
-            "user":{
-                "data": {
-                    "password": "Password or token, modify when the original expires or fails.",
-                    "device_imei": "Enabled device unique number (imei, mac, id, etc.)",
-                    "attr_show": "Display more information such as parking time in attributes",
-					"gps_conver": "Coordinate system for obtaining raw data from the platform",
-					"update_interval_seconds": "Update interval (10-3600 seconds), recommended to set to 90",
-					"sensors": "Sensors",
-                    "switchs": "Switches",
-                    "buttons": "Buttons",
-                    "with_map_card": "Display map in the entity more information dialog, requires installation of Baidu Map or MokeLan Map integration",
-                    "addressapi": "Address acquisition interface. Please register first before using API: [Gaode account web service key](https://lbs.amap.com/dev/key) , [Baidu account server-side AK](https://lbsyun.baidu.com/apiconsole/key)  , [Tencent WebServiceAPI Key](https://lbs.qq.com/dev/console/application/mine).",
-                    "api_key": "Interface key, leave blank if not acquiring address.",
-                    "private_key": "Private key value, fill in when using digital signature, otherwise leave blank."
-                },
-                "description": "More settings, coordinate system: Tucheng/Zhongxing Weishi-WGS84, Gaode/Youjia/Hello/Xiaoniu-National Measurement Bureau."
+    "error": {
+      "communication": "Username and password may be invalid, please check."
+    },
+    "abort": {
+      "single_instance_allowed": "Only a single configuration is allowed.",
+      "already_configured": "Do not reconfigure."
+    }
+  },
+  "options": {
+    "error": {
+      "invalid_low_volt_recover": "Recovery voltage must be higher than the low-voltage cutoff (or set to 0 for automatic hysteresis)."
+    },
+    "step": {
+      "user": {
+        "data": {
+          "password": "Password or token, modify when the original expires or fails.",
+          "device_imei": "Enabled device unique number (imei, mac, id, etc.)",
+          "attr_show": "Display more information such as parking time in attributes",
+          "gps_conver": "Coordinate system for obtaining raw data from the platform",
+          "update_interval_seconds": "Update interval (10-3600 seconds), recommended to set to 90",
+          "sensors": "Sensors",
+          "switchs": "Switches",
+          "buttons": "Buttons",
+          "with_map_card": "Display map in the entity more information dialog, requires installation of Baidu Map or MokeLan Map integration",
+          "address_distance": "Minimum movement distance to trigger address update (m)",
+          "addressapi": "Address acquisition interface. Please register first before using API: [Gaode account web service key](https://lbs.amap.com/dev/key) , [Baidu account server-side AK](https://lbsyun.baidu.com/apiconsole/key)  , [Tencent WebServiceAPI Key](https://lbs.qq.com/dev/console/application/mine).",
+          "api_key": "Interface key, leave blank if not acquiring address.",
+          "private_key": "Private key value, fill in when using digital signature, otherwise leave blank.",
+          "low_volt_cutoff": "Low-voltage cutoff (V, 0=off; e.g. 11.6 for 12V, 23.2 for 24V, 42.0 for 48V)",
+          "low_volt_recover": "Low-voltage recovery (V, 0=auto +5% hysteresis)",
+          "low_volt_flymode": "Enable airplane mode on low-voltage sleep (disable DTU offline auto-reboot first)"
+        },
+        "description": "More settings, coordinate system: Tuqiang/CMOBD/gps_mqtt-WGS84, Gaode/GoodDriver/Hello/Niu-GCJ02."
+      }
+    }
+  },
+  "selector": {
+    "gps_conver": {
+      "options": {
+        "wgs84": "WGS84 Coordinate System",
+        "gcj02": "National Measurement Bureau Coordinate (Mars Coordinate, GCJ02)",
+        "bd09": "Baidu Coordinate (BD09)"
+      }
+    },
+    "with_map_card": {
+      "options": {
+        "none": "Do not display map",
+        "baidu-map": "Display Baidu Map",
+        "gaode-map": "Display Gaode Map"
+      }
+    },
+    "sensors": {
+      "options": {
+        "lastruntime": "Last Run Time",
+        "laststoptime": "Last Stop Time",
+        "lastonlinetime": "Last Online Time",
+        "lastofflinetime": "Last Offline Time",
+        "parkingtime": "Parking Duration",
+        "lastseen": "Last Seen Time",
+        "latest_report_time": "Latest Report Time",
+        "address": "Current Address",
+        "speed": "Current Speed",
+        "totalkm": "Total Mileage",
+        "status": "Status",
+        "acc": "ACC Status",
+        "runorstop": "Running or Stopped",
+        "shake": "Shake Status",
+        "battery_status": "Battery Status",
+        "powbattery": "Battery Voltage",
+        "sleep_mode": "Sleep Mode",
+        "low_voltage": "Low Voltage Alert",
+        "offline_reason": "Offline Reason",
+        "today_dis": "Today Distance",
+        "yesterday_dis": "Yesterday Distance",
+        "month_dis": "Month Distance",
+        "year_dis": "Year Distance"
+      }
+    },
+    "switchs": {
+      "options": {
+        "defence": "Defence",
+        "defencemode": "Defence Mode",
+        "open_lock": "Open Lock",
+        "open_lock2": "Control Switch 2 (DO2)"
+      }
+    },
+    "buttons": {
+      "options": {
+        "bell": "Bell",
+        "nowtrack": "Now Track",
+        "reboot": "Reboot Device",
+        "openseat": "Open Seat",
+        "onoff2": "DO2 Pulse (1s)"
+      }
+    },
+    "addressapi": {
+      "options": {
+        "none": "Do not acquire address from API, use address information in the original platform",
+        "free": "Free acquisition of Baidu basic geographic information (stability and accuracy are poor)",
+        "gaode": "Gaode Map Reverse Geocoding Interface",
+        "baidu": "Baidu Map Reverse Geocoding Interface",
+        "tencent": "Tencent Map Reverse Geocoding Interface"
+      }
+    }
+  },
+  "entity": {
+    "device_tracker": {
+      "cloud_device_tracker": {
+        "state_attributes": {
+          "speed": {
+            "name": "Speed"
+          },
+          "course": {
+            "name": "Direction"
+          },
+          "status": {
+            "name": "Status"
+          },
+          "onlinestatus": {
+            "name": "Online Status"
+          },
+          "offline_reason": {
+            "name": "Offline Reason"
+          },
+          "sleep_mode": {
+            "name": "Sleep Mode"
+          },
+          "low_voltage": {
+            "name": "Low Voltage Alert"
+          },
+          "low_volt_cutoff": {
+            "name": "Low-Voltage Cutoff (V)"
+          },
+          "low_volt_recover": {
+            "name": "Low-Voltage Recovery (V)"
+          },
+          "device_low_volt_cutoff": {
+            "name": "Device Active Cutoff (V)"
+          },
+          "device_low_volt_recover": {
+            "name": "Device Active Recovery (V)"
+          },
+          "lv_flymode": {
+            "name": "Low-Voltage Airplane Mode"
+          },
+          "lv_sync_status": {
+            "name": "Threshold Sync Status"
+          },
+          "acc": {
+            "name": "ACC Status"
+          },
+          "csq": {
+            "name": "Signal Strength (CSQ)"
+          },
+          "gpsisfix": {
+            "name": "GPS Fix Status"
+          },
+          "In1": {
+            "name": "Switch 1 State (DO1)"
+          },
+          "In2": {
+            "name": "Switch 2 State (DO2)"
+          },
+          "lbslat": {
+            "name": "LBS Latitude"
+          },
+          "lbslng": {
+            "name": "LBS Longitude"
+          },
+          "lbsmap": {
+            "name": "LBS Map URL"
+          },
+          "distance": {
+            "name": "Device Reported Distance (m)"
+          },
+          "serverdistance": {
+            "name": "Server Calculated Distance (m)"
+          },
+          "device_status": {
+            "name": "Device Status"
+          },
+          "navistatus": {
+            "name": "Navigation Status"
+          },
+          "macaddr": {
+            "name": "MAC Address"
+          },
+          "expiration": {
+            "name": "Expiration"
+          },
+          "lastofflinetime": {
+            "name": "Last Offline Time"
+          },
+          "lastonlinetime": {
+            "name": "Last Online Time"
+          },
+          "last_update": {
+            "name": "Communication Time"
+          },
+          "querytime": {
+            "name": "Query Time"
+          },
+          "runorstop": {
+            "name": "Running or Stopped",
+            "state": {
+              "stop": "Stopped",
+              "run": "Running"
             }
+          },
+          "lastseen": {
+            "name": "Last Seen Time"
+          },
+          "latest_report_time": {
+            "name": "Latest Report Time"
+          },
+          "lastruntime": {
+            "name": "Last Run Time"
+          },
+          "laststoptime": {
+            "name": "Last Stop Time"
+          },
+          "parkingtime": {
+            "name": "Parking Duration"
+          },
+          "battery": {
+            "name": "Battery Level"
+          },
+          "battery_status": {
+            "name": "Battery Status"
+          },
+          "powbatteryvoltage": {
+            "name": "External Voltage"
+          },
+          "smallBatteryPercent": {
+            "name": "GPS Internal Battery Level"
+          },
+          "batteryvoltage": {
+            "name": "GPS Internal Battery Voltage"
+          },
+          "defence": {
+            "name": "Defence"
+          },
+          "shake": {
+            "name": "Shake"
+          },
+          "powerStatus": {
+            "name": "Power Status"
+          },
+          "percentageElectricQuantity": {
+            "name": "Battery Percentage"
+          },
+          "totalKm": {
+            "name": "Total Mileage (km)"
+          },
+          "today_dis": {
+            "name": "Today Distance (km)"
+          },
+          "yesterday_dis": {
+            "name": "Yesterday Distance (km)"
+          },
+          "month_dis": {
+            "name": "Month Distance (km)"
+          },
+          "year_dis": {
+            "name": "Year Distance (km)"
+          },
+          "positionType": {
+            "name": "Positioning Type"
+          },
+          "address": {
+            "name": "Address"
+          },
+          "gps_accuracy": {
+            "name": "GPS Accuracy"
+          },
+          "latitude": {
+            "name": "Latitude"
+          },
+          "longitude": {
+            "name": "Longitude"
+          },
+          "map_gcj_lat": {
+            "name": "Gaode Map Latitude"
+          },
+          "map_gcj_lng": {
+            "name": "Gaode Map Longitude"
+          },
+          "map_bd_lat": {
+            "name": "Baidu Map Latitude"
+          },
+          "map_bd_lng": {
+            "name": "Baidu Map Longitude"
+          },
+          "source_type": {
+            "name": "Data Source",
+            "state": {
+              "bluetooth_le": "Bluetooth Low Energy",
+              "bluetooth": "Bluetooth",
+              "gps": "GPS Positioning",
+              "router": "Router"
+            }
+          }
         }
+      }
     },
-	"selector": {
-		"gps_conver": {
-			"options": {
-				"wgs84": "WGS84 Coordinate System",
-				"gcj02": "National Measurement Bureau Coordinate (Mars Coordinate, GCJ02)",
-                "bd09": "Baidu Coordinate (BD09)"
-			}
-		},
-        "with_map_card": {
-			"options": {
-				"none": "Do not display map",
-				"baidu-map": "Display Baidu Map",
-                "gaode-map": "Display Gaode Map"
-			}
-		},
-        "sensors": {
-			"options": {
-                "lastruntime": "Last Run Time",
-				"laststoptime": "Last Stop Time",
-                "lastonlinetime": "Last Online Time",
-                "lastofflinetime": "Last Offline Time",
-				"parkingtime": "Parking Duration",
-                "lastseen": "Last Seen Time",
-                "latest_report_time": "Latest Report Time",
-                "address": "Current Address",
-                "speed": "Current Speed",
-                "totalkm": "Total Mileage",
-                "status": "Status",
-                "acc": "ACC Status",
-                "runorstop": "runorstop",
-                "shake": "shake",
-                "battery_status": "Battery Status",
-                "powbattery": "Battery Voltage",
-				"today_dis": "today dis",
-				"yesterday_dis": "yesterday dis",
-				"month_dis": "month dis",
-				"year_dis": "year dis"
-			}
-		},
-        "switchs": {
-			"options": {
-				"defence": "defence",
-                "defencemode": "defence mode",
-				"open_lock": "open lock"
-			}
-		},
-        "buttons": {
-			"options": {
-				"bell": "bell",
-                "nowtrack": "now track",
-                "reboot": "reboot"
-			}
-		},
-        "addressapi": {
-			"options": {
-                "none": "Do not acquire address from API, use address information in the original platform",
-                "free": "Free acquisition of Baidu basic geographic information (stability and accuracy are poor)",
-				"gaode": "Gaode Map Reverse Geocoding Interface",
-				"baidu": "Baidu Map Reverse Geocoding Interface",
-				"tencent": "Tencent Map Reverse Geocoding Interface"
-			}
-		}
-	},
-	"entity": {
-		"device_tracker": {
-			"cloud_device_tracker": {
-				"state_attributes": {
-					"speed": {
-					  "name": "Speed"
-					},
-					"course": {
-					  "name": "Direction"
-					},
-					"status": {
-					  "name": "Status"
-					},
-                    "onlinestatus": {
-					  "name": "Online Status"
-					},
-					"device_status": {
-					  "name": "Device Status"
-					},
-					"navistatus": {
-					  "name": "Navigation Status"
-					},
-					"macaddr": {
-					  "name": "MAC Address"
-					},
-                    "expiration": {
-					  "name": "Expiration"
-					},
-					"lastofflinetime": {
-					  "name": "Last Offline Time"
-					},					
-					"lastonlinetime": {
-					  "name": "Last Online Time"
-					},
-					"last_update": {
-					  "name": "Communication Time"
-					},
-					"querytime": {
-					  "name": "Query Time"
-					},
-					"runorstop": {
-					  "name": "Running or Stopped",
-					  "state": {
-						"stop": "Stopped",
-						"run": "Running"
-					  }
-					},
-					"lastseen": {
-					  "name": "Last Seen Time"
-					},
-                    "latest_report_time": {
-					  "name": "Latest Report Time"
-					},
-                    "lastruntime": {
-					  "name": "lastruntime"
-					},
-                    "laststoptime": {
-					  "name": "Last Stop Time"
-					},
-					"parkingtime": {
-					  "name": "Parking Duration"
-					},
-					"battery": {
-					  "name": "Battery Level"
-					},
-                    "battery_status": {
-					  "name": "Battery Status"
-					},
-                    "powbatteryvoltage": {
-					  "name": "External Voltage"
-					},
-                    "smallBatteryPercent": {
-					  "name": "GPS Internal Battery Level"
-					},
-                    "batteryvoltage": {
-					  "name": "GPS Internal Battery Voltage"
-					},
-                    "defence": {
-					  "name": "defence"
-					},
-                    "shake": {
-					  "name": "shake"
-					},
-                    "powerStatus": {
-					  "name": "Power Status"
-					},
-                    "percentageElectricQuantity": {
-					  "name": "Battery Percentage"
-					},
-                    "totalKm": {
-					  "name": "Total Mileage (km)"
-					},
-                    "today_dis": {
-					  "name": "today dis(km)"
-					},
-                    "yesterday_dis": {
-					  "name": "yesterday dis(km)"
-					},
-                    "month_dis": {
-					  "name": "month dis(km)"
-					},
-                    "year_dis": {
-					  "name": "year dis(km)"
-					},
-                    "positionType": {
-					  "name": "Positioning Type"
-					},
-                    "address": {
-					  "name": "Address"
-					},
-					"gps_accuracy": {
-					  "name": "GPS Accuracy"
-					},
-					"latitude": {
-					  "name": "Latitude"
-					},
-					"longitude": {
-					  "name": "Longitude"
-					},
-                    "map_gcj_lat": {
-					  "name": "Gaode Map Latitude"
-					},
-					"map_gcj_lng": {
-					  "name": "Gaode Map Longitude"
-					},
-                    "map_bd_lat": {
-					  "name": "Baidu Map Latitude"
-					},
-					"map_bd_lng": {
-					  "name": "Baidu Map Longitude"
-					},
-					"source_type": {
-					  "name": "Data Source",
-					  "state": {
-						"bluetooth_le": "Bluetooth Low Energy",
-						"bluetooth": "Bluetooth",
-						"gps": "GPS Positioning",
-						"router": "Router"
-					  }
-					}
-			    }
-			}
-		},
-		"sensor": {
-			"parkingtime": {
-				"name": "Parking Duration",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"lastruntime": {
-				"name": "Last Run Time",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "laststoptime": {
-				"name": "Last Stop Time",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-             "lastonlinetime": {
-				"name": "Last Online Time",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "lastofflinetime": {
-				"name": "Last Offline Time",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"address": {
-				"name": "Address",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"speed": {
-				"name": "Speed",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"totalkm": {
-				"name": "Total Mileage",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "status": {
-				"name": "Status",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"acc": {
-				"name": "ACC",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "runorstop": {
-				"name": "RunorStop",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "shake": {
-				"name": "Shake",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"powbattery": {
-				"name": "Battery Voltage",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "battery_status": {
-				"name": "Battery Status",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "lastseen": {
-				"name": "Last Seen",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "latest_report_time": {
-				"name": "Latest Report Time",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "today_dis": {
-				"name": "today dis",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "yesterday_dis": {
-				"name": "yesterda dis",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"month_dis": {
-				"name": "month dis",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "year_dis": {
-				"name": "year dis",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			}
-	    },
-		"switch": {
-			"defence": {
-				"name": "defence",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "defencemode": {
-				"name": "defence mode",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-			"open_lock": {
-				"name": "open lock",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			}
-	    },
-		"button": {
-			"bell": {
-				"name": "bell",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			},
-            "nowtrack": {
-				"name": "now track",
-				"state_attributes": {
-					"querytime": {
-					  "name": "Query Time"
-					}
-				}
-			}
-	    }
-	}
+    "sensor": {
+      "parkingtime": {
+        "name": "Parking Duration",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "lastruntime": {
+        "name": "Last Run Time",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "laststoptime": {
+        "name": "Last Stop Time",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "lastonlinetime": {
+        "name": "Last Online Time",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "lastofflinetime": {
+        "name": "Last Offline Time",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "address": {
+        "name": "Address",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "speed": {
+        "name": "Speed",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "totalkm": {
+        "name": "Total Mileage",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "status": {
+        "name": "Status",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "acc": {
+        "name": "ACC",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "runorstop": {
+        "name": "Running or Stopped",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "shake": {
+        "name": "Shake",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "powbattery": {
+        "name": "Battery Voltage",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "low_voltage": {
+            "name": "Low Voltage Alert"
+          },
+          "low_volt_cutoff": {
+            "name": "Low-Voltage Cutoff (V)"
+          },
+          "low_volt_recover": {
+            "name": "Low-Voltage Recovery (V)"
+          },
+          "device_low_volt_cutoff": {
+            "name": "Device Active Cutoff (V)"
+          },
+          "device_low_volt_recover": {
+            "name": "Device Active Recovery (V)"
+          },
+          "lv_flymode": {
+            "name": "Low-Voltage Airplane Mode"
+          },
+          "lv_sync_status": {
+            "name": "Threshold Sync Status"
+          }
+        }
+      },
+      "battery_status": {
+        "name": "Battery Status",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "sleep_mode": {
+        "name": "Sleep Mode",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "low_voltage": {
+        "name": "Low Voltage Alert",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "offline_reason": {
+        "name": "Offline Reason",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "lastseen": {
+        "name": "Last Seen",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "latest_report_time": {
+        "name": "Latest Report Time",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "today_dis": {
+        "name": "Today Distance",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "yesterday_dis": {
+        "name": "Yesterday Distance",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "month_dis": {
+        "name": "Month Distance",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "year_dis": {
+        "name": "Year Distance",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      }
+    },
+    "switch": {
+      "defence": {
+        "name": "Defence",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_command_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "defencemode": {
+        "name": "Defence Mode",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_command_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "open_lock": {
+        "name": "Open Lock",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_command_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "open_lock2": {
+        "name": "Control Switch 2",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_command_response": {
+            "name": "Command Response"
+          }
+        }
+      }
+    },
+    "button": {
+      "bell": {
+        "name": "Bell",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "nowtrack": {
+        "name": "Now Track",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "reboot": {
+        "name": "Reboot Device",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "openseat": {
+        "name": "Open Seat",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_response": {
+            "name": "Command Response"
+          }
+        }
+      },
+      "onoff2": {
+        "name": "DO2 Pulse",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          },
+          "last_response": {
+            "name": "Command Response"
+          }
+        }
+      }
+    }
+  }
 }
