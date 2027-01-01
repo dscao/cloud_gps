@@ -1,352 +1,178 @@
 function
-    sys.wait(15000)
-    local taskname = "userTask"
-    log.info(taskname, "start")
-
-    local nid = 1
-    -- 弯道拐点检测参数（可按实际路况微调）
-    local TURN_ANGLE_DEG = 25      -- 航向角变化阈值（度）
-    local TURN_MIN_SPEED = 10.0    -- 最低生效速度（km/h），过滤低速/原地航向漂移
-    local TURN_MIN_DIST = 15       -- 距上次上报的最小位移（米）
-    local TURN_MIN_INTERVAL = 3    -- 拐点上报最小冷却间隔（秒），防止环岛刷屏
-
-    local needup = 1
-    local needdw = 0
-    local needupall = 1
-    local need_final_gps = false
-    local need_online_sync = true  -- 启动及断网重连后强制上报 ol=1
-
-    local count = 0        -- 上报周期计数（秒）
-    local count2 = 0       -- GPS 未定位超时重启计数（秒）
-    local count3 = 0       -- 震动消抖计数（秒）
-    local lbs_count = 120  -- 基站查询降频计数（启动立即查一次）
-
-    local shake = 0
-    local lastshake = 0
-    local acc = 1
-    local gpsisfix = 0
-    local last_netsta = 0  -- 用于检测网络 0 -> 1 重连跳变
-
-    -- 上一次成功发送的状态缓存
-    local e = { adc = 0 }
-    -- 上一次成功发送的 GPS 坐标与航向
-    local gpslat, gpslng = 0, 0
-    local last_course = 0
-    local has_last_course = false
-
-    GpsInit()
-    GpsExecAgnss()
-    PronetStopProRecCh(1)
-    UartStopProRecCh(1) -- 如果串口数据还需要透传，需要删除此行
-
-    local EARTH_RADIUS = 6378.137
-    local atan2 = math.atan2 or math.atan
-
-    local function round(num, decimals)
-        if not num then return 0 end
-        local mult = 10 ^ (decimals or 0)
-        return math.floor(num * mult + 0.5) / mult
+sys.wait(15000)
+local tn="userTask"
+log.info(tn,"start")
+local nid,USE_ACC=1,false
+local IDLE_S,WAKE_S,HB_S,DW_S,TURN_D=180,60,3600,60,25
+local lv_cut,lv_rec,lv_fly,lv_s,rec_s=0,0,0,0,0
+local needup,needdw,needupall,final_g,sync_ol=1,0,1,false,true
+local slp,gps_on,mv_ok,dw_run,dw_sec=0,true,true,false,0
+local cnt,cnt2,cnt3,idle_s,lbs_s=0,0,0,0,120
+local shake,lshake,acc,fix,lv,lnet=0,0,1,0,0,0
+local e={adc=0,slp=0,lv=0}
+local glat,glng,lcrs,hcrs=0,0,0,false
+local atan2=math.atan2 or math.atan
+local function rnd(n,d) local m=10^(d or 0) return n and math.floor(n*m+0.5)/m or 0 end
+local function dist(a1,n1,a2,n2)
+  local r1,r2=math.rad(a1),math.rad(a2)
+  local sa,sb=math.sin((r1-r2)/2),math.sin((math.rad(n1)-math.rad(n2))/2)
+  local h=math.min(1,math.max(0,sa*sa+math.cos(r1)*math.cos(r2)*sb*sb))
+  return 2*math.asin(math.sqrt(h))*6378137
+end
+local function bear(a1,n1,a2,n2)
+  local dl,r1,r2=math.rad(n2-n1),math.rad(a1),math.rad(a2)
+  return (math.deg(atan2(math.sin(dl)*math.cos(r2),math.cos(r1)*math.sin(r2)-math.sin(r1)*math.cos(r2)*math.cos(dl)))+360)%360
+end
+local function gpsPwr(on)
+  if on and not gps_on then GpsSetPower(1);sys.wait(500);GpsExecAgnss();gps_on,cnt2=true,0
+  elseif (not on) and gps_on then GpsSetPower(0);gps_on,cnt2=false,0 end
+end
+GpsInit()
+GpsExecAgnss()
+PronetStopProRecCh(1)
+UartStopProRecCh(1)
+local ls=1
+while true do
+  local netr=PronetGetRecChAndDel(nid)
+  if netr then
+    local j=json.decode(netr)
+    if j and type(j)=="table" and j.cmd then
+      if j.cmd=="on1" then PerSetDo(1,1)
+      elseif j.cmd=="off1" then PerSetDo(1,0)
+      elseif j.cmd=="on2" then PerSetDo(2,1)
+      elseif j.cmd=="off2" then PerSetDo(2,0)
+      elseif j.cmd=="onoff2" then PerSetDo(2,1);sys.wait(1000);PerSetDo(2,0)
+      elseif j.cmd=="set_cfg" then
+        local c,r=tonumber(j.lv_cut),tonumber(j.lv_rec)
+        if c then lv_cut=math.max(0,math.min(150000,math.floor(c+0.5))) end
+        if r then lv_rec=math.max(0,math.min(160000,math.floor(r+0.5))) end
+        if j.lv_fly~=nil then lv_fly=(tonumber(j.lv_fly)==1 or j.lv_fly==true) and 1 or 0 end
+        if lv_cut==0 then lv_rec=0 elseif lv_rec<=lv_cut then lv_rec=lv_cut+math.max(500,math.floor(lv_cut*0.05)) end
+        lv_s,rec_s=0,0
+        if lv_cut==0 and slp==2 then slp,lv,idle_s,mv_ok=0,0,0,false;gpsPwr(true);needup,needupall=1,1 end
+      elseif j.cmd=="dw" then needupall,needdw,dw_run,dw_sec=1,1,true,0;gpsPwr(true)
+      elseif j.cmd=="reboot" then pm.reboot() end
+      if j.cmd~="dw" and j.cmd~="reboot" and PronetGetNetSta(nid)==1 then
+        local b=json.encode({cmd=j.cmd,res=1,ol=1,slp=slp,lv=lv,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,In1=PerGetDoSta(1),In2=PerGetDoSta(2),csq=mobile.csq(),t=os.time()})
+        if b then PronetSetSendCh(nid,b) end
+      end
     end
-
-    local function getDistance(lat1, lng1, lat2, lng2)
-        local radLat1 = math.rad(lat1)
-        local radLat2 = math.rad(lat2)
-        local a = radLat1 - radLat2
-        local b = math.rad(lng1) - math.rad(lng2)
-        local sinA = math.sin(a / 2)
-        local sinB = math.sin(b / 2)
-        local h = sinA * sinA + math.cos(radLat1) * math.cos(radLat2) * sinB * sinB
-        if h > 1 then h = 1 elseif h < 0 then h = 0 end
-        return 2 * math.asin(math.sqrt(h)) * EARTH_RADIUS * 1000
+  end
+  local ns=PronetGetNetSta(nid)
+  if ns==1 and lnet==0 then needup,needupall,sync_ol=1,1,true end
+  lnet=ns
+  local adc=tonumber(PerGetAdcGatherValByAdcId(1))
+  local adc_ok=adc and lv_cut>0 and adc>(lv_cut>=9000 and 5500 or 1000)
+  acc=USE_ACC and PerGetDiById(1) or 1
+  if slp==2 then
+    if lv_cut==0 or (adc_ok and adc>=lv_rec) then
+      rec_s=rec_s+ls
+      if lv_cut==0 or rec_s>=20 then slp,lv,lv_s,rec_s,idle_s,mv_ok=0,0,0,0,0,false;gpsPwr(true);needup,needupall,sync_ol=1,1,true end
+    else rec_s=0 end
+    cnt=cnt+ls
+    if cnt>=HB_S and ns==1 then
+      local hb=json.encode({t=os.time(),ol=1,adc=adc,slp=2,lv=1,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,csq=mobile.csq()})
+      if hb then PronetSetSendCh(nid,hb);cnt=0 end
     end
-
-    -- 计算从 (lat1, lng1) 指向 (lat2, lng2) 的航向角
-    local function calculateBearing(lat1, lng1, lat2, lng2)
-        local deltaLng = math.rad(lng2 - lng1)
-        local rLat1 = math.rad(lat1)
-        local rLat2 = math.rad(lat2)
-        local y = math.sin(deltaLng) * math.cos(rLat2)
-        local x = math.cos(rLat1) * math.sin(rLat2) - math.sin(rLat1) * math.cos(rLat2) * math.cos(deltaLng)
-        local bearing = math.deg(atan2(y, x))
-        return (bearing + 360) % 360
+    ls=(slp==2) and 5 or 1
+    sys.wait(ls*1000)
+  else
+    local ts=PerGetGpsZdSta()
+    if slp==1 then
+      if ts==1 or acc==0 then shake,lshake,cnt3=(ts==1 and 1 or shake),ts,0;slp,idle_s,mv_ok=0,0,(acc==0);gpsPwr(true);needup=1 end
+    else
+      cnt3=(ts==lshake) and (cnt3+ls) or 0;lshake=ts
+      if ts==1 and cnt3>=2 then shake=1 elseif ts==0 and cnt3>=30 then shake=0 end
     end
-
-    -- 计算两个航向角之间的最小夹角（0 ~ 180 度），自动处理 355° 与 5° 跨零跳变
-    local function angleDiff(a, b)
-        local diff = math.abs((a - b) % 360)
-        if diff > 180 then
-            diff = 360 - diff
+    if adc_ok and adc<lv_cut then
+      lv_s=lv_s+ls
+      if lv_s>=60 then
+        slp,lv,lv_s=2,1,0;gpsPwr(false)
+        if ns==1 then
+          local lp=json.encode({t=os.time(),ol=1,adc=adc,slp=2,lv=1,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,csq=mobile.csq()})
+          if lp then PronetSetSendCh(nid,lp) end
         end
-        return diff
+        e.adc,e.slp,e.lv,cnt=adc,2,1,0
+      end
+    else lv_s=0 end
+    if slp~=2 then
+      local fixed=gps_on and (libgnss.isFix()==true)
+      fix=fixed and 1 or 0
+      if (e.acc==0 and acc==1) or (e.s==1 and shake==0) then final_g=true end
+      local ref=(e.adc and e.adc>0) and e.adc or (adc or 0)
+      local adc_ch=adc~=nil and (math.abs(e.adc-adc)>math.max(500,math.floor(ref*0.02)))
+      local acc_ch,sh_ch,fx_ch,slp_ch,lv_ch=(e.acc~=acc),(e.s~=shake),(slp==0 and e.f~=fix),(e.slp~=slp),(e.lv~=lv)
+      if needupall==1 or sync_ol or adc_ch or acc_ch or sh_ch or fx_ch or slp_ch or lv_ch then needup=1 end
+      local act=(slp==0) and (acc==0 or shake==1)
+      local tg,mv,spd,crs,vcrs,tp=nil,0,0,lcrs,false,false
+      if gps_on and fixed and (slp==0 or dw_run or final_g) then
+        local rmc=libgnss.getRmc(2)
+        if rmc and rmc.lat and rmc.lng and (rmc.lat~=0 or rmc.lng~=0) then
+          tg=rmc;spd=rnd((tonumber(tg.speed) or 0)*1.852,1)
+          if glat~=0 or glng~=0 then mv=rnd(dist(tg.lat,tg.lng,glat,glng),1) else mv,needup=0,1 end
+          if mv>=25 or spd>=5 then mv_ok=true end
+          local rc=tonumber(tg.course)
+          if rc and spd>=2 then crs,vcrs=rnd(rc,1),true
+          elseif mv>=15 and (glat~=0 or glng~=0) then crs,vcrs=rnd(bear(glat,glng,tg.lat,tg.lng),1),true end
+          if act then
+            local df=math.abs((crs-lcrs)%360);if df>180 then df=360-df end
+            if hcrs and vcrs and spd>=10 and mv>=15 and cnt>=3 and df>=TURN_D then tp,needup=true,1
+            elseif mv>=100 or ((mv>=15 or spd>=2) and cnt>=15) or cnt>=60 then needup=1 end
+          end
+        end
+      elseif act and cnt>=30 then needup=1 end
+      local go_slp=false
+      if slp==0 and not dw_run then
+        if acc==1 and shake==0 and spd<2 then
+          idle_s=idle_s+ls
+          if idle_s>=(mv_ok and IDLE_S or WAKE_S) then go_slp,needup=true,1 end
+        else idle_s=0 end
+      end
+      if dw_run then dw_sec=dw_sec+ls;needup=(tg or dw_sec>=DW_S) and 1 or 0 end
+      if needup==1 and ns==1 then
+        local d={t=os.time()}
+        if needupall==1 or sync_ol then d.ol,d.lv_cut,d.lv_rec,d.lv_fly=1,lv_cut,lv_rec,lv_fly end
+        if needupall==1 then d.csq,d.In1,d.In2=mobile.csq(),PerGetDoSta(1),PerGetDoSta(2) end
+        if needdw==1 then d.dw=1 end
+        if tp then d.tp=1 end
+        if adc~=nil and (adc_ch or needupall==1) then d.adc=adc end
+        if acc_ch or needupall==1 then d.acc=acc end
+        if sh_ch or needupall==1 then d.s=shake end
+        if fx_ch or needupall==1 then d.f=fix end
+        if slp_ch or go_slp or needupall==1 then d.slp=go_slp and 1 or slp end
+        if lv_ch or needupall==1 then d.lv=lv end
+        if tg then d.m,d.gps=mv,{lat=rnd(tg.lat,6),lng=rnd(tg.lng,6),speed=spd,course=crs} end
+        local lupd,llng,llat=false,nil,nil
+        if needupall==1 or (dw_run and not tg) or (slp==0 and not fixed and lbs_s>=120) then
+          llng,llat=GetLbs();lbs_s=0
+          if llng and llat and (llng~=0 or llat~=0) and (needupall==1 or needdw==1 or e.lbslng~=llng or e.lbslat~=llat) then d.lbs={lng=llng,lat=llat};lupd=true end
+        end
+        local up=json.encode(d)
+        if up and next(d)~=nil then
+          log.info(tn,"up",up)
+          PronetSetSendCh(nid,up)
+          if d.adc~=nil then e.adc=d.adc end
+          if d.acc~=nil then e.acc=d.acc end
+          if d.s~=nil then e.s=d.s end
+          if d.f~=nil then e.f=d.f end
+          if d.slp~=nil then e.slp=d.slp end
+          if d.lv~=nil then e.lv=d.lv end
+          if lupd then e.lbslng,e.lbslat=llng,llat end
+          if tg then glat,glng=tg.lat,tg.lng;if vcrs then lcrs,hcrs=crs,true end end
+          needup,needupall,needdw,final_g,sync_ol,cnt=0,0,0,false,false,0
+          if dw_run then dw_run,dw_sec=false,0;if slp==1 then gpsPwr(false) end end
+        end
+      end
+      if go_slp then slp,dw_run,dw_sec=1,false,0;gpsPwr(false);collectgarbage("collect") end
+      cnt,lbs_s=cnt+ls,lbs_s+ls
+      if slp==0 and gps_on and act and not fixed then
+        cnt2=cnt2+ls
+        if cnt2>=300 then gpsPwr(false);sys.wait(1000);gpsPwr(true) end
+      else cnt2=0 end
+      if cnt>=HB_S then needup,needupall=1,1 end
+      ls=(slp==1 and not dw_run) and 3 or 1
+      sys.wait(ls*1000)
     end
-
-    while true do
-        -- 1. 解析下行网络指令
-        local netr = PronetGetRecChAndDel(nid)
-        if netr then
-            log.info(taskname, "netr data", netr)
-            local j = json.decode(netr)
-            if j and type(j) == "table" and j.cmd then
-                if j.cmd == "on1" then
-                    PerSetDo(1, 1)
-                elseif j.cmd == "off1" then
-                    PerSetDo(1, 0)
-                elseif j.cmd == "on2" then
-                    PerSetDo(2, 1)
-                elseif j.cmd == "off2" then
-                    PerSetDo(2, 0)
-                elseif j.cmd == "onoff2" then
-                    PerSetDo(2, 1)
-                    sys.wait(1000)
-                    PerSetDo(2, 0)
-                elseif j.cmd == "dw" then -- 立即定位
-                    needupall = 1
-                    needdw = 1
-                    needup = 1
-                elseif j.cmd == "reboot" then -- 重启
-                    pm.reboot()
-                end
-
-                if j.cmd ~= "dw" and j.cmd ~= "reboot" then
-                    local jb = {
-                        cmd = j.cmd,
-                        res = 1,
-                        ol = 1,
-                        In1 = PerGetDoSta(1),
-                        In2 = PerGetDoSta(2),
-                        csq = mobile.csq(),
-                        t = os.time()
-                    }
-                    local bck = json.encode(jb)
-                    if bck and PronetGetNetSta(nid) == 1 then
-                        PronetSetSendCh(nid, bck)
-                    end
-                end
-            end
-        end
-
-        -- 2. 检测网络重连（配合 MQTT LWT 恢复在线状态）
-        local netsta = PronetGetNetSta(nid)
-        if netsta == 1 and last_netsta == 0 then
-            log.info(taskname, "MQTT network online, trigger full sync")
-            needup = 1
-            needupall = 1
-            need_online_sync = true
-        end
-        last_netsta = netsta
-
-        -- 3. 采集外设与传感器状态
-        local adc = tonumber(PerGetAdcGatherValByAdcId(1))
-        acc = PerGetDiById(1)
-
-        local thisshake = PerGetGpsZdSta()
-        if thisshake == lastshake then
-            count3 = count3 + 1
-        else
-            count3 = 0
-        end
-        lastshake = thisshake
-        if thisshake == 1 and count3 > 2 then
-            shake = 1
-        elseif thisshake == 0 and count3 > 30 then
-            shake = 0
-        end
-
-        local fixed = libgnss.isFix() == true
-        gpsisfix = fixed and 1 or 0
-
-        -- 检测“启动->熄火”或“震动->静止”跳变，触发一次停车尾点上报
-        if (e.acc == 0 and acc == 1) or (e.s == 1 and shake == 0) then
-            need_final_gps = true
-        end
-
-        -- 4. 判断状态变化及弯道/位移/周期触发条件
-        local adc_changed = adc ~= nil and (math.abs(e.adc - adc) > 500)
-        local acc_changed = (e.acc ~= acc)
-        local shake_changed = (e.s ~= shake)
-        local fix_changed = (e.f ~= gpsisfix)
-
-        if needupall == 1 or needdw == 1 or need_online_sync or adc_changed or acc_changed or shake_changed or fix_changed then
-            needup = 1
-        end
-
-        local is_active = (acc == 0 or shake == 1)
-        local tg = nil
-        local moved_m = 0
-        local speed_kmh = 0
-        local current_course = last_course
-        local has_valid_course = false
-        local is_turn_point = false
-
-        if (is_active or needdw == 1 or need_final_gps) and fixed then
-            local rmc = libgnss.getRmc(2)
-            if rmc and rmc.lat and rmc.lng and (rmc.lat ~= 0 or rmc.lng ~= 0) then
-                tg = rmc
-                speed_kmh = round((tonumber(tg.speed) or 0) * 1.852, 1)
-                if gpslat ~= 0 or gpslng ~= 0 then
-                    moved_m = round(getDistance(tg.lat, tg.lng, gpslat, gpslng), 1)
-                else
-                    moved_m = 0
-                    needup = 1 -- 首次定位立即上报
-                end
-
-                -- 优先使用模块原生航向，低速/无航向时用两点方位角兜底
-                local rmc_course = tonumber(tg.course)
-                if rmc_course and speed_kmh >= 2.0 then
-                    current_course = round(rmc_course, 1)
-                    has_valid_course = true
-                elseif moved_m >= 15 and (gpslat ~= 0 or gpslng ~= 0) then
-                    current_course = round(calculateBearing(gpslat, gpslng, tg.lat, tg.lng), 1)
-                    has_valid_course = true
-                end
-
-                if is_active then
-                    -- 弯道拐点检测：高速转弯且满足位移与冷却间隔，立即补点
-                    if has_last_course and has_valid_course
-                        and speed_kmh >= TURN_MIN_SPEED
-                        and moved_m >= TURN_MIN_DIST
-                        and count >= TURN_MIN_INTERVAL
-                        and angleDiff(current_course, last_course) >= TURN_ANGLE_DEG then
-                        is_turn_point = true
-                        needup = 1
-                    -- 直线行驶：位移超过 100m 立即报，或每 15s 报一次；怠速静止：每 60s 报一次
-                    elseif moved_m >= 100 then
-                        needup = 1
-                    elseif (moved_m >= 15 or speed_kmh >= 2.0) and count >= 15 then
-                        needup = 1
-                    elseif count >= 60 then
-                        needup = 1
-                    end
-                end
-            end
-        elseif is_active and count >= 30 then
-            -- 活跃但未定位，每 30s 同步一次心跳/LBS
-            needup = 1
-        end
-
-        -- 5. 仅在需要上报且网络在线时组装 JSON
-        if needup == 1 and netsta == 1 then
-            local d = {}
-            d.t = os.time()
-
-            if needupall == 1 or need_online_sync then
-                d.ol = 1
-            end
-            if needupall == 1 then
-                d.csq = mobile.csq()
-                d.In1 = PerGetDoSta(1)
-                d.In2 = PerGetDoSta(2)
-            end
-            if needdw == 1 then
-                d.dw = 1
-            end
-            if is_turn_point then
-                d.tp = 1
-            end
-            if adc ~= nil and (adc_changed or needupall == 1) then
-                d.adc = adc
-            end
-            if acc_changed or needupall == 1 then
-                d.acc = acc
-            end
-            if shake_changed or needupall == 1 then
-                d.s = shake
-            end
-            if fix_changed or needupall == 1 then
-                d.f = gpsisfix
-            end
-
-            -- 组装 GPS 数据
-            local pending_lat, pending_lng = nil, nil
-            if tg then
-                d.m = moved_m
-                d.gps = {
-                    lat = round(tg.lat, 6),
-                    lng = round(tg.lng, 6),
-                    speed = speed_kmh,
-                    course = current_course
-                }
-
-                if libgnss.getGga then
-                    local gga = libgnss.getGga(2)
-                    local hdop = gga and tonumber(gga.hdop)
-                    if hdop and hdop > 0 then
-                        d.gps.accuracy = round(hdop * 5, 1)
-                    end
-                end
-
-                pending_lat, pending_lng = tg.lat, tg.lng
-            end
-
-            -- 降频获取 LBS（全量上报、强制定位、或未定位满 120 秒时）
-            local lbs_updated = false
-            local new_lbslng, new_lbslat = nil, nil
-            if needupall == 1 or needdw == 1 or (not fixed and lbs_count >= 120) then
-                local llng, llat = GetLbs()
-                lbs_count = 0
-                if llng and llat and (llng ~= 0 or llat ~= 0) then
-                    if needupall == 1 or needdw == 1 or e.lbslng ~= llng or e.lbslat ~= llat then
-                        d.lbs = { lng = llng, lat = llat }
-                        new_lbslng, new_lbslat = llng, llat
-                        lbs_updated = true
-                    end
-                end
-            end
-
-            local updata = json.encode(d)
-            if updata and next(d) ~= nil then
-                log.info(taskname, "updata", updata)
-                PronetSetSendCh(nid, updata)
-
-                if d.adc ~= nil then e.adc = d.adc end
-                if d.acc ~= nil then e.acc = d.acc end
-                if d.s ~= nil then e.s = d.s end
-                if d.f ~= nil then e.f = d.f end
-                if lbs_updated then
-                    e.lbslng, e.lbslat = new_lbslng, new_lbslat
-                end
-                if pending_lat and pending_lng then
-                    gpslat, gpslng = pending_lat, pending_lng
-                    if has_valid_course then
-                        last_course = current_course
-                        has_last_course = true
-                    end
-                end
-
-                needup = 0
-                needupall = 0
-                needdw = 0
-                need_final_gps = false
-                need_online_sync = false
-                count = 0
-            end
-        end
-
-        -- 6. 计数器维护与 GPS 异常看门狗
-        count = count + 1
-        lbs_count = lbs_count + 1
-
-        if is_active and not fixed then
-            count2 = count2 + 1
-            if count2 >= 300 then
-                log.warn(taskname, "GPS fix timeout, restarting GNSS")
-                GpsSetPower(0)
-                sys.wait(1000)
-                GpsSetPower(1)
-                sys.wait(1000)
-                GpsExecAgnss()
-                count2 = 0
-            end
-        else
-            count2 = 0
-        end
-
-        -- 静止状态每小时全量心跳一次
-        if count >= 3600 then
-            needup = 1
-            needupall = 1
-        end
-
-        sys.wait(1000)
-    end
+  end
+end
 end
