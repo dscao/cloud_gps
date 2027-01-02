@@ -1,12 +1,14 @@
 {
   "domain": "cloud_gps",
   "name": "云平台GPS",
-  "codeowners": ["@dscao"],
+  "codeowners": [
+    "@dscao"
+  ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/dscao/cloud_gps",  
+  "documentation": "https://github.com/dscao/cloud_gps",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/dscao/cloud_gps/issues",  
+  "issue_tracker": "https://github.com/dscao/cloud_gps/issues",
   "requirements": [],
-  "version": "2026.12.25.1"
+  "version": "2027.1.2"
 }

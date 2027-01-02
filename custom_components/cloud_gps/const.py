@@ -1,4 +1,3 @@
-
 """Constants for cloud gps."""
 DOMAIN = "cloud_gps"
 
@@ -10,7 +9,7 @@ REQUIRED_FILES = [
     "translations/en.json",
     "translations/zh-Hans.json",
 ]
-VERSION = "2025.7.9"
+VERSION = "2027.1.1"
 ISSUE_URL = "https://github.com/dscao/cloud_gps/issues"
 
 STARTUP = """
@@ -54,6 +53,11 @@ CONF_ADDRESSAPI_KEY = "api_key"
 CONF_PRIVATE_KEY = "private_key"
 CONF_WITH_MAP_CARD = "with_map_card"
 
+# gps_mqtt 多电压欠压保护配置
+CONF_LOW_VOLT_CUTOFF = "low_volt_cutoff"
+CONF_LOW_VOLT_RECOVER = "low_volt_recover"
+CONF_LOW_VOLT_FLYMODE = "low_volt_flymode"
+
 COORDINATOR = "coordinator"
 UNDO_UPDATE_LISTENER = "undo_update_listener"
 
@@ -77,6 +81,9 @@ KEY_RUNORSTOP = "runorstop"
 KEY_SHAKE = "shake"
 KEY_BATTERY = "powbattery"
 KEY_BATTERY_STATUS = "battery_status"
+KEY_SLEEP_MODE = "sleep_mode"
+KEY_LOW_VOLTAGE = "low_voltage"
+KEY_OFFLINE_REASON = "offline_reason"
 KEY_TODAY_DIS = "today_dis"
 KEY_YESTERDAY_DIS = "yesterday_dis"
 KEY_MONTH_DIS = "month_dis"

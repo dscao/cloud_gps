@@ -1,0 +1,178 @@
+function
+sys.wait(15000)
+local tn="userTask"
+log.info(tn,"start")
+local nid,USE_ACC=1,false
+local IDLE_S,WAKE_S,HB_S,DW_S,TURN_D=180,60,3600,60,25
+local lv_cut,lv_rec,lv_fly,lv_s,rec_s=0,0,0,0,0
+local needup,needdw,needupall,final_g,sync_ol=1,0,1,false,true
+local slp,gps_on,mv_ok,dw_run,dw_sec=0,true,true,false,0
+local cnt,cnt2,cnt3,idle_s,lbs_s=0,0,0,0,120
+local shake,lshake,acc,fix,lv,lnet=0,0,1,0,0,0
+local e={adc=0,slp=0,lv=0}
+local glat,glng,lcrs,hcrs=0,0,0,false
+local atan2=math.atan2 or math.atan
+local function rnd(n,d) local m=10^(d or 0) return n and math.floor(n*m+0.5)/m or 0 end
+local function dist(a1,n1,a2,n2)
+  local r1,r2=math.rad(a1),math.rad(a2)
+  local sa,sb=math.sin((r1-r2)/2),math.sin((math.rad(n1)-math.rad(n2))/2)
+  local h=math.min(1,math.max(0,sa*sa+math.cos(r1)*math.cos(r2)*sb*sb))
+  return 2*math.asin(math.sqrt(h))*6378137
+end
+local function bear(a1,n1,a2,n2)
+  local dl,r1,r2=math.rad(n2-n1),math.rad(a1),math.rad(a2)
+  return (math.deg(atan2(math.sin(dl)*math.cos(r2),math.cos(r1)*math.sin(r2)-math.sin(r1)*math.cos(r2)*math.cos(dl)))+360)%360
+end
+local function gpsPwr(on)
+  if on and not gps_on then GpsSetPower(1);sys.wait(500);GpsExecAgnss();gps_on,cnt2=true,0
+  elseif (not on) and gps_on then GpsSetPower(0);gps_on,cnt2=false,0 end
+end
+GpsInit()
+GpsExecAgnss()
+PronetStopProRecCh(1)
+UartStopProRecCh(1)
+local ls=1
+while true do
+  local netr=PronetGetRecChAndDel(nid)
+  if netr then
+    local j=json.decode(netr)
+    if j and type(j)=="table" and j.cmd then
+      if j.cmd=="on1" then PerSetDo(1,1)
+      elseif j.cmd=="off1" then PerSetDo(1,0)
+      elseif j.cmd=="on2" then PerSetDo(2,1)
+      elseif j.cmd=="off2" then PerSetDo(2,0)
+      elseif j.cmd=="onoff2" then PerSetDo(2,1);sys.wait(1000);PerSetDo(2,0)
+      elseif j.cmd=="set_cfg" then
+        local c,r=tonumber(j.lv_cut),tonumber(j.lv_rec)
+        if c then lv_cut=math.max(0,math.min(150000,math.floor(c+0.5))) end
+        if r then lv_rec=math.max(0,math.min(160000,math.floor(r+0.5))) end
+        if j.lv_fly~=nil then lv_fly=(tonumber(j.lv_fly)==1 or j.lv_fly==true) and 1 or 0 end
+        if lv_cut==0 then lv_rec=0 elseif lv_rec<=lv_cut then lv_rec=lv_cut+math.max(500,math.floor(lv_cut*0.05)) end
+        lv_s,rec_s=0,0
+        if lv_cut==0 and slp==2 then slp,lv,idle_s,mv_ok=0,0,0,false;gpsPwr(true);needup,needupall=1,1 end
+      elseif j.cmd=="dw" then needupall,needdw,dw_run,dw_sec=1,1,true,0;gpsPwr(true)
+      elseif j.cmd=="reboot" then pm.reboot() end
+      if j.cmd~="dw" and j.cmd~="reboot" and PronetGetNetSta(nid)==1 then
+        local b=json.encode({cmd=j.cmd,res=1,ol=1,slp=slp,lv=lv,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,In1=PerGetDoSta(1),In2=PerGetDoSta(2),csq=mobile.csq(),t=os.time()})
+        if b then PronetSetSendCh(nid,b) end
+      end
+    end
+  end
+  local ns=PronetGetNetSta(nid)
+  if ns==1 and lnet==0 then needup,needupall,sync_ol=1,1,true end
+  lnet=ns
+  local adc=tonumber(PerGetAdcGatherValByAdcId(1))
+  local adc_ok=adc and lv_cut>0 and adc>(lv_cut>=9000 and 5500 or 1000)
+  acc=USE_ACC and PerGetDiById(1) or 1
+  if slp==2 then
+    if lv_cut==0 or (adc_ok and adc>=lv_rec) then
+      rec_s=rec_s+ls
+      if lv_cut==0 or rec_s>=20 then slp,lv,lv_s,rec_s,idle_s,mv_ok=0,0,0,0,0,false;gpsPwr(true);needup,needupall,sync_ol=1,1,true end
+    else rec_s=0 end
+    cnt=cnt+ls
+    if cnt>=HB_S and ns==1 then
+      local hb=json.encode({t=os.time(),ol=1,adc=adc,slp=2,lv=1,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,csq=mobile.csq()})
+      if hb then PronetSetSendCh(nid,hb);cnt=0 end
+    end
+    ls=(slp==2) and 5 or 1
+    sys.wait(ls*1000)
+  else
+    local ts=PerGetGpsZdSta()
+    if slp==1 then
+      if ts==1 or acc==0 then shake,lshake,cnt3=(ts==1 and 1 or shake),ts,0;slp,idle_s,mv_ok=0,0,(acc==0);gpsPwr(true);needup=1 end
+    else
+      cnt3=(ts==lshake) and (cnt3+ls) or 0;lshake=ts
+      if ts==1 and cnt3>=2 then shake=1 elseif ts==0 and cnt3>=30 then shake=0 end
+    end
+    if adc_ok and adc<lv_cut then
+      lv_s=lv_s+ls
+      if lv_s>=60 then
+        slp,lv,lv_s=2,1,0;gpsPwr(false)
+        if ns==1 then
+          local lp=json.encode({t=os.time(),ol=1,adc=adc,slp=2,lv=1,lv_cut=lv_cut,lv_rec=lv_rec,lv_fly=lv_fly,csq=mobile.csq()})
+          if lp then PronetSetSendCh(nid,lp) end
+        end
+        e.adc,e.slp,e.lv,cnt=adc,2,1,0
+      end
+    else lv_s=0 end
+    if slp~=2 then
+      local fixed=gps_on and (libgnss.isFix()==true)
+      fix=fixed and 1 or 0
+      if (e.acc==0 and acc==1) or (e.s==1 and shake==0) then final_g=true end
+      local ref=(e.adc and e.adc>0) and e.adc or (adc or 0)
+      local adc_ch=adc~=nil and (math.abs(e.adc-adc)>math.max(500,math.floor(ref*0.02)))
+      local acc_ch,sh_ch,fx_ch,slp_ch,lv_ch=(e.acc~=acc),(e.s~=shake),(slp==0 and e.f~=fix),(e.slp~=slp),(e.lv~=lv)
+      if needupall==1 or sync_ol or adc_ch or acc_ch or sh_ch or fx_ch or slp_ch or lv_ch then needup=1 end
+      local act=(slp==0) and (acc==0 or shake==1)
+      local tg,mv,spd,crs,vcrs,tp=nil,0,0,lcrs,false,false
+      if gps_on and fixed and (slp==0 or dw_run or final_g) then
+        local rmc=libgnss.getRmc(2)
+        if rmc and rmc.lat and rmc.lng and (rmc.lat~=0 or rmc.lng~=0) then
+          tg=rmc;spd=rnd((tonumber(tg.speed) or 0)*1.852,1)
+          if glat~=0 or glng~=0 then mv=rnd(dist(tg.lat,tg.lng,glat,glng),1) else mv,needup=0,1 end
+          if mv>=25 or spd>=5 then mv_ok=true end
+          local rc=tonumber(tg.course)
+          if rc and spd>=2 then crs,vcrs=rnd(rc,1),true
+          elseif mv>=15 and (glat~=0 or glng~=0) then crs,vcrs=rnd(bear(glat,glng,tg.lat,tg.lng),1),true end
+          if act then
+            local df=math.abs((crs-lcrs)%360);if df>180 then df=360-df end
+            if hcrs and vcrs and spd>=10 and mv>=15 and cnt>=3 and df>=TURN_D then tp,needup=true,1
+            elseif mv>=100 or ((mv>=15 or spd>=2) and cnt>=15) or cnt>=60 then needup=1 end
+          end
+        end
+      elseif act and cnt>=30 then needup=1 end
+      local go_slp=false
+      if slp==0 and not dw_run then
+        if acc==1 and shake==0 and spd<2 then
+          idle_s=idle_s+ls
+          if idle_s>=(mv_ok and IDLE_S or WAKE_S) then go_slp,needup=true,1 end
+        else idle_s=0 end
+      end
+      if dw_run then dw_sec=dw_sec+ls;needup=(tg or dw_sec>=DW_S) and 1 or 0 end
+      if needup==1 and ns==1 then
+        local d={t=os.time()}
+        if needupall==1 or sync_ol then d.ol,d.lv_cut,d.lv_rec,d.lv_fly=1,lv_cut,lv_rec,lv_fly end
+        if needupall==1 then d.csq,d.In1,d.In2=mobile.csq(),PerGetDoSta(1),PerGetDoSta(2) end
+        if needdw==1 then d.dw=1 end
+        if tp then d.tp=1 end
+        if adc~=nil and (adc_ch or needupall==1) then d.adc=adc end
+        if acc_ch or needupall==1 then d.acc=acc end
+        if sh_ch or needupall==1 then d.s=shake end
+        if fx_ch or needupall==1 then d.f=fix end
+        if slp_ch or go_slp or needupall==1 then d.slp=go_slp and 1 or slp end
+        if lv_ch or needupall==1 then d.lv=lv end
+        if tg then d.m,d.gps=mv,{lat=rnd(tg.lat,6),lng=rnd(tg.lng,6),speed=spd,course=crs} end
+        local lupd,llng,llat=false,nil,nil
+        if needupall==1 or (dw_run and not tg) or (slp==0 and not fixed and lbs_s>=120) then
+          llng,llat=GetLbs();lbs_s=0
+          if llng and llat and (llng~=0 or llat~=0) and (needupall==1 or needdw==1 or e.lbslng~=llng or e.lbslat~=llat) then d.lbs={lng=llng,lat=llat};lupd=true end
+        end
+        local up=json.encode(d)
+        if up and next(d)~=nil then
+          log.info(tn,"up",up)
+          PronetSetSendCh(nid,up)
+          if d.adc~=nil then e.adc=d.adc end
+          if d.acc~=nil then e.acc=d.acc end
+          if d.s~=nil then e.s=d.s end
+          if d.f~=nil then e.f=d.f end
+          if d.slp~=nil then e.slp=d.slp end
+          if d.lv~=nil then e.lv=d.lv end
+          if lupd then e.lbslng,e.lbslat=llng,llat end
+          if tg then glat,glng=tg.lat,tg.lng;if vcrs then lcrs,hcrs=crs,true end end
+          needup,needupall,needdw,final_g,sync_ol,cnt=0,0,0,false,false,0
+          if dw_run then dw_run,dw_sec=false,0;if slp==1 then gpsPwr(false) end end
+        end
+      end
+      if go_slp then slp,dw_run,dw_sec=1,false,0;gpsPwr(false);collectgarbage("collect") end
+      cnt,lbs_s=cnt+ls,lbs_s+ls
+      if slp==0 and gps_on and act and not fixed then
+        cnt2=cnt2+ls
+        if cnt2>=300 then gpsPwr(false);sys.wait(1000);gpsPwr(true) end
+      else cnt2=0 end
+      if cnt>=HB_S then needup,needupall=1,1 end
+      ls=(slp==1 and not dw_run) and 3 or 1
+      sys.wait(ls*1000)
+    end
+  end
+end
+end

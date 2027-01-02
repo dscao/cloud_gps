@@ -1,21 +1,26 @@
 """Adds config flow for cloud."""
 import logging
-import asyncio
 import json
-import time, datetime
+import time
 import requests
-import re
 import hashlib
 import base64
-import urllib.parse
 import paho.mqtt.client as mqtt
-import homeassistant.helpers.config_validation as cv
-from homeassistant.const import CONF_NAME, CONF_USERNAME, CONF_PASSWORD, CONF_CLIENT_ID
-from homeassistant.helpers.selector import SelectSelector, SelectSelectorConfig, SelectSelectorMode, TextSelector, TextSelectorConfig
+from homeassistant.const import CONF_NAME, CONF_USERNAME, CONF_PASSWORD
+from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+    TextSelectorConfig,
+)
 from collections import OrderedDict
 from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.util import slugify
+import voluptuous as vol
 
 from .const import (
     CONF_GPS_CONVER,
@@ -29,7 +34,9 @@ from .const import (
     CONF_SENSORS,
     CONF_SWITCHS,
     CONF_BUTTONS,
-    KEY_QUERYTIME,
+    CONF_LOW_VOLT_CUTOFF,
+    CONF_LOW_VOLT_RECOVER,
+    CONF_LOW_VOLT_FLYMODE,
     KEY_PARKING_TIME,
     KEY_LASTSTOPTIME,
     KEY_LASTRUNTIME,
@@ -45,6 +52,10 @@ from .const import (
     KEY_BATTERY_STATUS,
     KEY_RUNORSTOP,
     KEY_SHAKE,
+    KEY_SLEEP_MODE,
+    KEY_LOW_VOLTAGE,
+    KEY_OFFLINE_REASON,
+    CONF_UPDATE_ADDRESSDISTANCE,
     CONF_POSITION_DISTANCE,
     CHARGE_INTERVAL_PREFIX,
     CONF_ADDRESSAPI,
@@ -59,29 +70,26 @@ from .const import (
     KEY_CHARGE_DISTANCE,
 )
 
-import voluptuous as vol
-
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
 USER_AGENT_CMOBD = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_1_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.43(0x18002b2d) NetType/4G Language/zh_CN'
 USER_AGENT_NIU = 'manager/4.6.48 (android; IN2020 11);lang=zh-CN;clientIdentifier=Domestic;timezone=Asia/Shanghai;model=IN2020;deviceName=IN2020;ostype=android'
 USER_AGENT_GOODDRIVER = 'gooddriver/7.9.1 CFNetwork/1410.0.3 Darwin/22.6.0'
 
-
-WEBHOST = {    
+WEBHOST = {
     "tuqiang123.com": "途强在线",
     "tuqiang.net": "途强物联",
-    "gooddriver.cn": "优驾盒子联网版", 
-    "niu.com": "小牛电动车（暂未调试）",    
-    "cmobd.com": "中移行车卫士（*密码填写token）",    
+    "gooddriver.cn": "优驾盒子联网版",
+    "niu.com": "小牛电动车（暂未调试）",
+    "cmobd.com": "中移行车卫士（*密码填写token）",
     "hellobike.com": "哈啰智能芯（*密码填写token）",
     "auto.amap.com": "高德车机版（*密码直接粘贴完整抓包Raw文本）",
     "macless_haystack": "macless_haystack（*用户名填写 服务器Url，密码填写Key Json）",
-    "gps_mqtt": "gps_mqtt（*用户名填写 mqtt服务器 server||user||password||client_id，密码填写mqtt主题）"
+    "gps_mqtt": "gps_mqtt（*用户名填写 mqtt服务器 server||user||password||client_id，密码填写mqtt主题）",
 }
 
-API_HOST_TUQIANG123 = "https://www.tuqiang123.com"   # https://www.tuqiangol.com 或者 https://www.tuqiang123.com
+API_HOST_TUQIANG123 = "https://www.tuqiang123.com"
 API_HOST_TUQIANGNET = "https://www.tuqiang.net"
-API_HOST_TOKEN_GOODDRIVER = "https://ssl.gooddriver.cn"  # "https://ssl.gooddriver.cn" 或者 "http://121.41.101.95:8080"
+API_HOST_TOKEN_GOODDRIVER = "https://ssl.gooddriver.cn"
 API_URL_GOODDRIVER = "http://restcore.gooddriver.cn/API/Values/HudDeviceDetail/"
 API_HOST_TOKEN_NIU = "https://account.niu.com"
 API_URL_NIU = "https://app-api.niu.com"
@@ -91,14 +99,14 @@ API_URL_AUTOAMAP = "http://ts.amap.com/ws/tservice/internal/link/mobile/get?ent=
 
 _LOGGER = logging.getLogger(__name__)
 
+
 def parse_raw_http_to_amap_pwd(raw_http_text: str) -> str:
     """解析 HTTP Raw 报文，无损提取完整路径、所有 Header 和 Body，保存为 JSON"""
     if not raw_http_text:
         return ""
-        
+
     raw_http_text = raw_http_text.lstrip()
-    
-    # 拆分 Header 区域和 Body 区域
+
     if "\r\n\r\n" in raw_http_text:
         header_block, body_block = raw_http_text.split("\r\n\r\n", 1)
     elif "\n\n" in raw_http_text:
@@ -107,33 +115,42 @@ def parse_raw_http_to_amap_pwd(raw_http_text: str) -> str:
         header_block = raw_http_text
         body_block = ""
 
-    lines = header_block.strip().split('\n')
-    if not lines: return ""
-    
+    lines = header_block.strip().split("\n")
+    if not lines:
+        return ""
+
     request_line = lines[0].strip()
-    
-    # 1. 提取完整 URL 路径 (连带参数原封不动保留，不解码)
+
     url_path = ""
     if " " in request_line:
         url_path = request_line.split(" ")[1]
 
-    # 2. 提取所有的 Headers
     headers = {}
     for line in lines[1:]:
         if ":" in line:
             key, val = line.split(":", 1)
             headers[key.strip()] = val.strip()
 
-    # 3. 提取 Body
     raw_payload = body_block.strip()
-    
-    # 封装为 JSON 存储，完美保留上下文
+
     data = {
         "url_path": url_path,
         "headers": headers,
-        "body": raw_payload
+        "body": raw_payload,
     }
     return json.dumps(data)
+
+
+def _create_mqtt_client(client_id: str):
+    """兼容 paho-mqtt 1.x 与 2.x"""
+    try:
+        return mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION1,
+            client_id=client_id,
+        )
+    except AttributeError:
+        return mqtt.Client(client_id=client_id)
+
 
 @config_entries.HANDLERS.register(DOMAIN)
 class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
@@ -150,121 +167,105 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         self.userid = None
         self.usertype = None
         self.cloudpgs_token = None
-            
+
     def __encode(self, code):
-        en_code = ''
+        en_code = ""
         for s in code:
-            en_code = en_code + str(ord(s)) + '|'
+            en_code = en_code + str(ord(s)) + "|"
         return en_code[:-1]
-        
+
     def md5_hash(self, text):
-        md5 = hashlib.md5()        
-        md5.update(text.encode('utf-8'))        
-        encrypted_text = md5.hexdigest()        
-        return encrypted_text
-        
+        md5 = hashlib.md5()
+        md5.update(text.encode("utf-8"))
+        return md5.hexdigest()
+
     def _login_tuqiang123(self, username, password):
         p_data = {
-            'ver': '1',
-            'method': 'login',
-            'account': username,
-            'password': self.__encode(password),
-            'language': 'zh'
+            "ver": "1",
+            "method": "login",
+            "account": username,
+            "password": self.__encode(password),
+            "language": "zh",
         }
-        url = API_HOST_TUQIANG123 + '/api/regdc'
+        url = API_HOST_TUQIANG123 + "/api/regdc"
         response = self.session.post(url, data=p_data)
-        verurl = API_HOST_TUQIANG123 + '/api/regdc?ver=1&method=getAuthWay&account=' + username
+        verurl = API_HOST_TUQIANG123 + "/api/regdc?ver=1&method=getAuthWay&account=" + username
         resver = self.session.get(verurl)
         _LOGGER.debug(resver.json())
         if not resver.json().get("data") == "":
             msg = "账号开户了" + resver.json().get("data") + "登录二次认证，请关闭二次验证后再尝试！"
-            return {"msg":msg}
-        _LOGGER.debug("headers: %s", self.session.headers)
-        _LOGGER.debug("cookies: %s", self.session.cookies)
+            return {"msg": msg}
         _LOGGER.info(response.json())
-        if response.json()['code'] == 0:
-            url = API_HOST_TUQIANG123 + '/customer/getProviderList'
+        if response.json()["code"] == 0:
+            url = API_HOST_TUQIANG123 + "/customer/getProviderList"
             resp = self.session.post(url, data=None).json()
-            _LOGGER.debug(resp)
-            self.userid = resp['data']['user']['userId']
-            self.usertype = resp['data']['user']['type']
+            self.userid = resp["data"]["user"]["userId"]
+            self.usertype = resp["data"]["user"]["type"]
         return response.json()
-        
-        
+
     def _devicelist_tuqiang123(self):
-        url = API_HOST_TUQIANG123 + '/device/list'
+        url = API_HOST_TUQIANG123 + "/device/list"
         p_data = {
-            'dateType': 'activation',
-            'equipment.userId': self.userid
+            "dateType": "activation",
+            "equipment.userId": self.userid,
         }
-        resp = self.session.post(url, data=p_data).json()
-        return resp
-        
+        return self.session.post(url, data=p_data).json()
+
     def _login_tuqiangnet(self, username, password):
         p_data = {
-            'timeZone': '28800',
-            'token': '',
-            'userName': username,
-            'password': password,
-            'lang': 'zh'
+            "timeZone": "28800",
+            "token": "",
+            "userName": username,
+            "password": password,
+            "lang": "zh",
         }
-        url = API_HOST_TUQIANGNET + '/loginVerification'
+        url = API_HOST_TUQIANGNET + "/loginVerification"
         response = self.session.post(url, data=p_data)
-        _LOGGER.debug("headers: %s", self.session.headers)
-        _LOGGER.debug("cookies: %s", self.session.cookies)
-        _LOGGER.debug(response)
-        if response.json()['code'] == 0:
+        if response.json()["code"] == 0:
             _LOGGER.info(response.json())
             self.cloudpgs_token = response.json()["data"]["token"]
         return response.json()
-            
+
     def _devicelist_tuqiangnet(self):
-        url = API_HOST_TUQIANGNET + '/device/getDeviceList'
+        url = API_HOST_TUQIANGNET + "/device/getDeviceList"
         p_data = {
-            'token': self.cloudpgs_token,
-            'userId': self.userid
+            "token": self.cloudpgs_token,
+            "userId": self.userid,
         }
-        resp = self.session.post(url, data=p_data).json()        
-        return resp
-        
+        return self.session.post(url, data=p_data).json()
+
     def _login_gooddriver(self, username, password):
         p_data = {
-            'U_ACCOUNT': username,
-            'U_PASSWORD': self.md5_hash(password)
+            "U_ACCOUNT": username,
+            "U_PASSWORD": self.md5_hash(password),
         }
-        url = API_HOST_TOKEN_GOODDRIVER + '/UserServices/Login2018'
-        response = self.session.post(url, data=json.dumps(p_data))
-        return response.json()
+        url = API_HOST_TOKEN_GOODDRIVER + "/UserServices/Login2018"
+        return self.session.post(url, data=json.dumps(p_data)).json()
 
     def _devicelist_cmobd(self, token):
-        url = API_URL_CMOBD
         p_data = {
-            "cmd":"userVehicles",
-            "ver":1,
+            "cmd": "userVehicles",
+            "ver": 1,
             "token": token,
-            "pageNo":0,
-            "pageSize":10
+            "pageNo": 0,
+            "pageSize": 10,
         }
-        resp = self.session.post(url, data=p_data).json()        
-        return resp
-        
+        return self.session.post(API_URL_CMOBD, data=p_data).json()
+
     def _get_cmobd_tracker(self, token, vehicleid):
-        url = API_URL_CMOBD
         p_data = {
-           "cmd": "weappVehicleRunStatus", 
-           "ver": 1, 
-           "token": token, 
-           "vehicleId": vehicleid, 
-           "isNeedGps": "1", 
-           "gpsStartTime": ""
+            "cmd": "weappVehicleRunStatus",
+            "ver": 1,
+            "token": token,
+            "vehicleId": vehicleid,
+            "isNeedGps": "1",
+            "gpsStartTime": "",
         }
-        resp = self.session.post(url, data=p_data).json()
-        return resp
-        
+        return self.session.post(API_URL_CMOBD, data=p_data).json()
+
     def _get_niu_token(self, username, password):
-        """获取小牛 Token (使用验证过的 V3 接口)"""
-        # 注意：这里修正为验证过的 V3 登录接口，确保与 data_fetcher 一致
-        url = API_HOST_TOKEN_NIU + '/app/v3/passport/login'
+        """获取小牛 Token (V3 接口)"""
+        url = API_HOST_TOKEN_NIU + "/app/v3/passport/login"
         md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
         data = {
             "account": username,
@@ -273,156 +274,124 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             "scope": "base",
             "app_id": "niu_ktdrr960",
         }
-        
-        # 增加 headers 模拟 App
         headers = {
-            'User-Agent': 'manager/4.6.48 (android; IN2020 11);lang=zh-CN',
-            'Accept-Language': 'zh-CN,zh;q=0.9'
+            "User-Agent": "manager/4.6.48 (android; IN2020 11);lang=zh-CN",
+            "Accept-Language": "zh-CN,zh;q=0.9",
         }
-
         try:
-            # 使用 self.session 保持连接，增加超时设置
             r = self.session.post(url, data=data, headers=headers, timeout=10)
-            r.raise_for_status() # 如果是 4xx/5xx 错误直接抛出异常
+            r.raise_for_status()
         except Exception as e:
-            _LOGGER.error(f"NIU Login Error: {e}")
-            # 返回一个带 status 的字典，防止后续代码 .get("status") 报错
+            _LOGGER.error("NIU Login Error: %s", e)
             return {"status": -1, "desc": "网络请求失败，可能用户名或密码不正确"}
 
         try:
-            data = r.json()
-            _LOGGER.debug("get niu token data: %s", data)
-            return data
+            return r.json()
         except json.JSONDecodeError:
             return {"status": -1, "desc": "解析响应失败"}
 
     def _get_niu_vehicles_info(self, token):
         """获取小牛车辆列表"""
-        # 使用与 data_fetcher 一致的 V3 接口，确保获取到正确的 sn_id
-        url = API_URL_NIU + '/v3/motoinfo/list'
+        url = API_URL_NIU + "/v3/motoinfo/list"
         headers = {
             "token": token,
-            "User-Agent": "manager/4.6.48 (android; IN2020 11);lang=zh-CN"
+            "User-Agent": "manager/4.6.48 (android; IN2020 11);lang=zh-CN",
         }
-        
         try:
-            # GET 请求不应该带 data=[] 参数，这不符合规范且可能导致部分服务器报错
             r = self.session.get(url, headers=headers, timeout=10)
             r.raise_for_status()
         except Exception as e:
-            _LOGGER.error(f"NIU Get Vehicle List Error: {e}")
+            _LOGGER.error("NIU Get Vehicle List Error: %s", e)
             return {"status": -1, "desc": "获取车辆列表失败"}
-        
+
         try:
-            data = r.json()
-            # 简单检查数据结构是否符合预期
-            if "data" not in data or "items" not in data["data"]:
-                _LOGGER.warning("NIU Vehicle List structure unexpected: %s", data)
-            return data
+            return r.json()
         except json.JSONDecodeError:
             return {"status": -1, "desc": "解析车辆列表失败"}
-        
+
     def _devicelist_hellobike(self, token):
         url = API_URL_HELLOBIKE + "?rent.user.getUseBikePagePrimeInfoV3"
         p_data = {
-            "token" : token,
-            "action" : "rent.user.getUseBikePagePrimeInfoV3"
+            "token": token,
+            "action": "rent.user.getUseBikePagePrimeInfoV3",
         }
-        resp = self.session.post(url, data=json.dumps(p_data)).json()
-        return resp
-        
+        return self.session.post(url, data=json.dumps(p_data)).json()
+
     def _get_hellobike_tracker(self, token, bikeNo):
         url = API_URL_HELLOBIKE + "?rent.order.getRentBikeStatus"
         p_data = {
-            "bikeNo" : bikeNo,
-            "token" : token,
-            "action" : "rent.order.getRentBikeStatus"
+            "bikeNo": bikeNo,
+            "token": token,
+            "action": "rent.order.getRentBikeStatus",
         }
-        resp = self.session.post(url, data=json.dumps(p_data)).json()
-        return resp
-        
+        return self.session.post(url, data=json.dumps(p_data)).json()
+
     def _devicelist_autoamap(self, token):
         try:
-            # 尝试按最新的 JSON 格式解析
             req_data = json.loads(token)
             url = "http://ts.amap.com" + req_data.get("url_path", "")
             headers = req_data.get("headers", {})
-            p_data = req_data.get("body", "").encode('utf-8')
-            
-            # 清理会引发冲突或乱码的 Header，让 requests 自动处理长度和解压缩
+            p_data = req_data.get("body", "").encode("utf-8")
+
             for key in ["Content-Length", "content-length", "Host", "host", "Accept-Encoding"]:
                 headers.pop(key, None)
-                
-            resp = self.session.post(url, headers=headers, data=p_data).json()
-            return resp
+
+            return self.session.post(url, headers=headers, data=p_data).json()
         except (json.JSONDecodeError, TypeError):
-            # 兼容老版手填 || 分割的代码
             url = str.format(API_URL_AUTOAMAP + token.split("||")[0])
             p_data = token.split("||")[2]
-            resp = self.session.post(url, data=p_data).json()
-            return resp
-        
+            return self.session.post(url, data=p_data).json()
+
     def _test_macless_haystack(self, url, username, password):
         auth_header = self.basic_auth(username, password)
         headers = {"authorization": auth_header}
-        _LOGGER.debug("url: %s, headers:%s", url, headers)
         try:
-            resp = requests.get(url, headers=headers)
+            resp = requests.get(url, headers=headers, timeout=10)
             resp.raise_for_status()
-
         except requests.exceptions.ConnectionError as e:
-            _LOGGER.error(f"连接错误：{e}")
-            return {"success": False, "error": f"连接错误：{e}"}  # 返回字典
+            return {"success": False, "error": f"连接错误：{e}"}
         except requests.exceptions.Timeout as e:
-            _LOGGER.error(f"请求超时：{e}")
             return {"success": False, "error": f"请求超时：{e}"}
         except requests.exceptions.HTTPError as e:
-            _LOGGER.error(f"HTTP 错误：状态码 {e.response.status_code}, 原因：{e}")
             return {"success": False, "error": f"HTTP 错误：状态码 {e.response.status_code}, 原因：{e}"}
-        except requests.exceptions.RequestException as e:  # 处理其他所有请求异常
-            _LOGGER.error(f"请求失败：{e}")
+        except requests.exceptions.RequestException as e:
             return {"success": False, "error": f"请求失败：{e}"}
-
-        _LOGGER.debug(resp)
         return {"success": True, "response": resp}
-        
+
     def basic_auth(self, username, password):
         userpass = f"{username}:{password}"
-        encoded_credentials = base64.b64encode(userpass.encode('utf-8')).decode('utf-8')
+        encoded_credentials = base64.b64encode(userpass.encode("utf-8")).decode("utf-8")
         return "Basic " + encoded_credentials
-        
+
     def test_mqtt_connection(self, server, port, username, password, mqtt_clientid=None, use_ssl=False):
         """测试 MQTT 服务器连接"""
         result = {"success": False, "error": ""}
         connected = False
-        
+
         def on_connect(client, userdata, flags, rc):
             nonlocal connected
             if rc == 0:
                 connected = True
             else:
                 result["error"] = f"Connection failed with code {rc}"
-                
+
         client_id_prefix = slugify(username) if username else "ha_mqtt"
-        client_id = f"{client_id_prefix}_{int(time.time())}" 
-        if mqtt_clientid:
-            client_id = mqtt_clientid
-        
-        client = mqtt.Client(client_id=client_id)
+        client_id = mqtt_clientid or f"{client_id_prefix}_{int(time.time())}"
+
+        client = _create_mqtt_client(client_id)
         client.on_connect = on_connect
-        
-        if username and password:
+
+        if username not in (None, "", "None") and password is not None:
             client.username_pw_set(username, password)
-            
+
         if use_ssl:
             client.tls_set()
-            client.tls_insecure_set(True)  # 巴法云需要跳过证书验证
-        
+            client.tls_insecure_set(True)
+
         try:
-            client.connect(server, port, 5)  # 5秒连接超时
-            client.loop_start()  # 启动网络循环（非阻塞）
-            
-            # 等待连接结果，最多5秒
+            client.connect(server, port, 5)
+            client.loop_start()
+
             for _ in range(10):
                 if connected:
                     result["success"] = True
@@ -437,11 +406,11 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 client.loop_stop()
                 client.disconnect()
-            except:
+            except Exception:
                 pass
-        
+
         return result
-        
+
     def parse_mqtt_server(self, server_str):
         """解析 MQTT 服务器地址，支持 host:port 格式"""
         use_ssl = False
@@ -450,378 +419,279 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             server_str = server_str[6:]
         elif server_str.startswith("tcp://"):
             server_str = server_str[6:]
-        
+
         if ":" in server_str:
             host, port = server_str.split(":", 1)
             return host, int(port), use_ssl
         return server_str, 8883 if use_ssl else 1883, use_ssl
-            
-    async def async_step_user(self, user_input={}):
+
+    async def async_step_user(self, user_input=None):
         self._errors = {}
         if user_input is not None:
-            # Check if entered host is already in HomeAssistant
             existing = await self._check_existing(user_input[CONF_NAME])
             if existing:
                 return self.async_abort(reason="already_configured")
 
-            # If it is not, continue with communication test
-            config_data = {}            
+            config_data = {}
             username = user_input[CONF_USERNAME]
             password = user_input[CONF_PASSWORD]
             webhost = user_input[CONF_WEB_HOST]
-            
             devices = []
 
-            if webhost=="tuqiang.net":
-                headers = {
-                    'User-Agent': USER_AGENT
-                }
-                self.session.headers = headers
-
-                status = await self.hass.async_add_executor_job(self._login_tuqiangnet, username, password)                    
+            if webhost == "tuqiang.net":
+                self.session.headers = {"User-Agent": USER_AGENT}
+                status = await self.hass.async_add_executor_job(self._login_tuqiangnet, username, password)
                 if status.get("code") == 0:
                     deviceslist_data = await self.hass.async_add_executor_job(self._devicelist_tuqiangnet)
-                    _LOGGER.debug(deviceslist_data)
                     if deviceslist_data.get("code") == 0:
                         for deviceslist in deviceslist_data["data"]:
                             devices.append(str(deviceslist["imei"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = status.get("msg")
-                    
-            elif webhost=="tuqiang123.com":
-                headers = {
-                    'User-Agent': USER_AGENT
-                }
-                self.session.headers = headers
 
+            elif webhost == "tuqiang123.com":
+                self.session.headers = {"User-Agent": USER_AGENT}
                 status = await self.hass.async_add_executor_job(self._login_tuqiang123, username, password)
                 if status.get("code") == 0:
                     deviceslist_data = await self.hass.async_add_executor_job(self._devicelist_tuqiang123)
-                    _LOGGER.debug(deviceslist_data)
                     if deviceslist_data.get("code") == 0:
                         for deviceslist in deviceslist_data["data"]["result"]:
                             devices.append(str(deviceslist["equipmentDetail"]["imei"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = status.get("msg")
-                    
 
-            elif webhost=="gooddriver.cn":
-                headers = {
-                    'User-Agent': USER_AGENT_GOODDRIVER,
-                    'SDF': '6928FAA6-B970-F5A5-85F0-73D4299D99A8',
-                    'Content-Type': 'application/x-www-form-urlencoded'
+            elif webhost == "gooddriver.cn":
+                self.session.headers = {
+                    "User-Agent": USER_AGENT_GOODDRIVER,
+                    "SDF": "6928FAA6-B970-F5A5-85F0-73D4299D99A8",
+                    "Content-Type": "application/x-www-form-urlencoded",
                 }
-                self.session.headers = headers
-
                 self.session.verify = True
                 status = await self.hass.async_add_executor_job(self._login_gooddriver, username, password)
-                _LOGGER.debug(status)
                 if status.get("ERROR_CODE") == 0:
-                    deviceslist_data = status["MESSAGE"]["USER_VEHICLEs"]
-                    _LOGGER.debug(deviceslist_data)
-                    for deviceslist in deviceslist_data:
+                    for deviceslist in status["MESSAGE"]["USER_VEHICLEs"]:
                         url = API_URL_GOODDRIVER + str(deviceslist["UV_ID"])
                         resp = await self.hass.async_add_executor_job(self.session.get, url)
-                        if resp.json()['ERROR_CODE'] == 0:
+                        if resp.json()["ERROR_CODE"] == 0:
                             devices.append(str(deviceslist["UV_ID"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = status.get("ERROR_MESSAGE")
-                    
 
             elif webhost == "niu.com":
-                # 设置通用 Header，与 helper 中的保持一致
-                headers = {
-                    'User-Agent': 'manager/4.6.48 (android; IN2020 11);lang=zh-CN',
-                    'Accept-Language': 'zh-CN,zh;q=0.9'
-                }
-                self.session.headers.update(headers)
+                self.session.headers.update({
+                    "User-Agent": "manager/4.6.48 (android; IN2020 11);lang=zh-CN",
+                    "Accept-Language": "zh-CN,zh;q=0.9",
+                })
                 self.session.verify = True
 
-                # 1. 获取 Token
                 tokendata = await self.hass.async_add_executor_job(self._get_niu_token, username, password)
-                
-                # 检查登录结果
                 if not tokendata or tokendata.get("status") != 0:
                     self._errors["base"] = tokendata.get("desc", "登录失败，请检查账号或密码")
                     return await self._show_config_form(user_input)
-                
-                # 尝试提取 Token
+
                 try:
                     token = tokendata["data"]["token"]["access_token"]
                 except (KeyError, TypeError):
                     self._errors["base"] = "登录成功但返回数据异常(无法获取Token)"
                     return await self._show_config_form(user_input)
 
-                # 2. 获取车辆列表
                 if token:
                     devicelistinfo = await self.hass.async_add_executor_job(self._get_niu_vehicles_info, token)
-                    
-                    # 检查列表获取结果
                     if not devicelistinfo or devicelistinfo.get("status") != 0:
-                         self._errors["base"] = devicelistinfo.get("desc", "获取车辆列表失败")
-                         return await self._show_config_form(user_input)
-                    
-                    # 提取车辆 SN
+                        self._errors["base"] = devicelistinfo.get("desc", "获取车辆列表失败")
+                        return await self._show_config_form(user_input)
+
                     if "data" in devicelistinfo and "items" in devicelistinfo["data"]:
                         deviceslist_data = devicelistinfo["data"]["items"]
-                        _LOGGER.debug(deviceslist_data)
-                        
                         if not deviceslist_data:
                             self._errors["base"] = "该账号下未发现小牛电动车"
                             return await self._show_config_form(user_input)
 
                         for deviceslist in deviceslist_data:
-                            # 这里的 sn_id 对应 niu_data_fetcher.py 中的 device_imei 参数
                             devices.append(str(deviceslist["sn_id"]))
-                
-                        # 3. 保存配置
-                        await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                        await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                         self._abort_if_unique_id_configured()
-                        
+
                         config_data[CONF_USERNAME] = username
                         config_data[CONF_PASSWORD] = password
                         config_data[CONF_DEVICES] = devices
                         config_data[CONF_WEB_HOST] = webhost
-                        
-                        _LOGGER.debug(devices)
-                        
-                        return self.async_create_entry(
-                            title=user_input[CONF_NAME], data=config_data
-                        )
+                        return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                     else:
                         self._errors["base"] = "获取到的车辆数据格式不正确"
                 else:
                     self._errors["base"] = "Token 获取失败"
-                    
-            elif webhost=="cmobd.com":
-                headers = {
-                    'Host': 'lsapp.cmobd.com',                    
-                    'agent': 'Lushang/5.0.0',
-                    'Cookie': 'node-ls-api=' + password,
-                    'content-type': 'application/json',                    
-                    'User-Agent': USER_AGENT_CMOBD,
-                    'Referer': 'https://servicewechat.com/wx351871af12293380/31/page-frame.html'
-                }
-                
-                self.session.headers = headers
 
+            elif webhost == "cmobd.com":
+                self.session.headers = {
+                    "Host": "lsapp.cmobd.com",
+                    "agent": "Lushang/5.0.0",
+                    "Cookie": "node-ls-api=" + password,
+                    "content-type": "application/json",
+                    "User-Agent": USER_AGENT_CMOBD,
+                    "Referer": "https://servicewechat.com/wx351871af12293380/31/page-frame.html",
+                }
                 self.session.verify = True
                 status = await self.hass.async_add_executor_job(self._devicelist_cmobd, password)
-                _LOGGER.debug(status)
                 if status.get("result") != 0:
                     self._errors["base"] = status.get("note")
-                    return await self._show_config_form(user_input)   
+                    return await self._show_config_form(user_input)
                 if status:
-                    deviceslist_data = status.get("dataList")
-                    _LOGGER.debug(deviceslist_data)
-                    for deviceslist in deviceslist_data:
+                    for deviceslist in status.get("dataList", []):
                         resp = await self.hass.async_add_executor_job(self._get_cmobd_tracker, password, str(deviceslist["vehicleID"]))
-                        if resp['result'] == 0:
+                        if resp["result"] == 0:
                             devices.append(str(deviceslist["vehicleID"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = "communication"
-                    
-            elif webhost=="hellobike.com":
-                headers = {
-                    'content_type': 'text/plain;charset=utf-8',
-                    'Accept': 'application/json, text/plain, */*'
-                }                
-                self.session.headers = headers
+
+            elif webhost == "hellobike.com":
+                self.session.headers = {
+                    "content_type": "text/plain;charset=utf-8",
+                    "Accept": "application/json, text/plain, */*",
+                }
                 self.session.verify = True
-                
                 status = await self.hass.async_add_executor_job(self._devicelist_hellobike, password)
-                _LOGGER.debug(status)
-                
                 if status.get("code") != 0:
                     self._errors["base"] = status.get("msg")
-                    
-                    
-                if status["data"].get("userBikeList"):
-                    deviceslist_data = status["data"]["userBikeList"]
-                    _LOGGER.debug(deviceslist_data)
-                    for deviceslist in deviceslist_data:
+
+                if (status.get("data") or {}).get("userBikeList"):
+                    for deviceslist in status["data"]["userBikeList"]:
                         resp = await self.hass.async_add_executor_job(self._get_hellobike_tracker, password, str(deviceslist["bikeNo"]))
-                        if resp['code'] == 0:
+                        if resp["code"] == 0:
                             devices.append(str(deviceslist["bikeNo"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = "communication"
-                    
-            elif webhost=="auto.amap.com":
+
+            elif webhost == "auto.amap.com":
                 raw_text = user_input[CONF_PASSWORD]
-                
-                # 判断是已经解析好的 JSON，还是纯粘贴的抓包文本
                 if "{" in raw_text and '"url_path"' in raw_text:
                     formatted_password = raw_text
-                elif ("HTTP/" in raw_text or "POST " in raw_text or "GET " in raw_text):
+                elif "HTTP/" in raw_text or "POST " in raw_text or "GET " in raw_text:
                     formatted_password = parse_raw_http_to_amap_pwd(raw_text)
                 else:
-                    formatted_password = raw_text # 兼容旧版
+                    formatted_password = raw_text
 
-                # 去测试验证
                 status = await self.hass.async_add_executor_job(self._devicelist_autoamap, formatted_password)
-                _LOGGER.debug("状态: %s", status)
-                
                 if status.get("result") != "true":
                     self._errors["base"] = status.get("message", "API 拒绝或签名失败")
                     return await self._show_config_form(user_input)
-                    
+
                 if status.get("data") and status["data"].get("carLinkInfoList"):
-                    deviceslist_data = status["data"]["carLinkInfoList"]
-                    for deviceslist in deviceslist_data:
+                    for deviceslist in status["data"]["carLinkInfoList"]:
                         devices.append(str(deviceslist["tid"]))
-                
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
+
+                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_USERNAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
                     self._abort_if_unique_id_configured()
-                    
+
                     config_data[CONF_USERNAME] = username
                     config_data[CONF_PASSWORD] = formatted_password
                     config_data[CONF_DEVICES] = devices
                     config_data[CONF_WEB_HOST] = webhost
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                    return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
                 else:
                     self._errors["base"] = "communication"
-                    
-            elif webhost=="macless_haystack":
+
+            elif webhost == "macless_haystack":
                 if username.find("||") == -1:
                     username = username + "||0||0"
-                status = await self.hass.async_add_executor_job(self._test_macless_haystack, username.split("||")[0], username.split("||")[1], username.split("||")[2])
-                _LOGGER.debug(status)
-                
-                if status.get("success") == False:
+                status = await self.hass.async_add_executor_job(
+                    self._test_macless_haystack,
+                    username.split("||")[0],
+                    username.split("||")[1],
+                    username.split("||")[2],
+                )
+                if status.get("success") is False:
                     self._errors["base"] = status.get("error")
                     return await self._show_config_form(user_input)
-                
+
                 if status.get("response").text != "Nothing to see here.":
-                    _LOGGER.error("服务器参数不正确，返回的值提示服务器不正确。 %s", status.get("error",""))
-                    self._errors["base"] = "服务器参数不正确，返回的值提示服务器不正确。" + status.get("error","")
+                    self._errors["base"] = "服务器参数不正确，返回的值提示服务器不正确。" + status.get("error", "")
                     return await self._show_config_form(user_input)
-                
+
                 try:
                     json_data = json.loads(password)
-                except:
-                    _LOGGER.error("密码中填写的json数据解析错误")
+                except Exception:
                     self._errors["base"] = "密码中填写的json数据解析错误。"
                     return await self._show_config_form(user_input)
                 if not isinstance(json_data, list):
                     self._errors["base"] = "密码中填写的json数据格式不正确。"
                     return await self._show_config_form(user_input)
-                
-                if isinstance(json_data, list):
-                    for deviceslist in json_data:
-                        devices.append(str(deviceslist["id"]))
 
-                    await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_NAME]}-{user_input[CONF_WEB_HOST]}".replace(".","_"))
-                    self._abort_if_unique_id_configured()
-                    
-                    config_data[CONF_USERNAME] = username
-                    config_data[CONF_PASSWORD] = password
-                    config_data[CONF_DEVICES] = devices
-                    config_data[CONF_WEB_HOST] = webhost
-                    
-                    _LOGGER.debug(devices)
-                    
-                    return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
-            elif webhost=="gps_mqtt":
-                # 确保用户名格式正确
+                for deviceslist in json_data:
+                    devices.append(str(deviceslist["id"]))
+
+                await self.async_set_unique_id(f"cloudpgs-{user_input[CONF_NAME]}-{user_input[CONF_WEB_HOST]}".replace(".", "_"))
+                self._abort_if_unique_id_configured()
+
+                config_data[CONF_USERNAME] = username
+                config_data[CONF_PASSWORD] = password
+                config_data[CONF_DEVICES] = devices
+                config_data[CONF_WEB_HOST] = webhost
+                return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
+
+            elif webhost == "gps_mqtt":
                 if "||" not in username:
-                    _LOGGER.error("mqtt服务器格式不正确，请按 server||username||password||clientID 格式")
                     self._errors["base"] = "mqtt服务器格式不正确，请按 server||username||password||clientID 格式，最后的||clientID可以省略"
                     return await self._show_config_form(user_input)
-                
+
                 mqtt_parts = username.split("||")
                 if len(mqtt_parts) < 3:
-                    _LOGGER.error("mqtt服务器格式不正确，请按 server||username||password||clientID 格式")
                     self._errors["base"] = "mqtt服务器格式不正确，请按 server||username||password||clientID 格式，最后的||clientID可以省略"
                     return await self._show_config_form(user_input)
-                
-                server_str = mqtt_parts[0]
 
+                server_str = mqtt_parts[0]
                 mqtt_username = mqtt_parts[1]
                 mqtt_password = mqtt_parts[2]
-                if len(mqtt_parts) == 4:
-                    mqtt_clientid = mqtt_parts[3]
-                else:
-                    mqtt_clientid = None
-                
-                # 解析服务器地址和端口
-                server, port, use_ssl= self.parse_mqtt_server(server_str) 
-                
-                # 测试 MQTT 连接
+                mqtt_clientid = mqtt_parts[3] if len(mqtt_parts) >= 4 and mqtt_parts[3] else None
+
+                server, port, use_ssl = self.parse_mqtt_server(server_str)
+
                 connection_test = await self.hass.async_add_executor_job(
                     self.test_mqtt_connection,
                     server,
@@ -829,35 +699,31 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                     mqtt_username,
                     mqtt_password,
                     mqtt_clientid,
-                    use_ssl
+                    use_ssl,
                 )
-                
+
                 if not connection_test["success"]:
                     _LOGGER.error("MQTT 连接失败: %s", connection_test["error"])
                     self._errors["base"] = f"MQTT 连接失败: {connection_test['error']}"
                     return await self._show_config_form(user_input)
-                
-                # 验证主题格式
+
                 topic = user_input[CONF_PASSWORD]
                 if not topic or not topic.strip():
                     self._errors["base"] = "主题不能为空"
                     return await self._show_config_form(user_input)
-                    
+
                 devices.append(topic)
-                
-                await self.async_set_unique_id(f"cloudpgs-{server}-{user_input[CONF_PASSWORD]}".replace(".","_").replace("/","_").replace(" ",""))
+
+                await self.async_set_unique_id(
+                    f"cloudpgs-{server}-{user_input[CONF_PASSWORD]}".replace(".", "_").replace("/", "_").replace(" ", "")
+                )
                 self._abort_if_unique_id_configured()
-                
+
                 config_data[CONF_USERNAME] = username
                 config_data[CONF_PASSWORD] = password
                 config_data[CONF_DEVICES] = devices
                 config_data[CONF_WEB_HOST] = webhost
-                
-                _LOGGER.debug(devices)
-                    
-                return self.async_create_entry(
-                        title=user_input[CONF_NAME], data=config_data
-                    )
+                return self.async_create_entry(title=user_input[CONF_NAME], data=config_data)
 
             else:
                 self._errors["base"] = "未选择有效平台"
@@ -867,14 +733,11 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._show_config_form(user_input)
 
     async def _show_config_form(self, user_input):
-
-        # Defaults
         device_name = "平台名称GPS"
         data_schema = OrderedDict()
         data_schema[vol.Required(CONF_NAME, default=device_name)] = str
-        data_schema[vol.Required(CONF_USERNAME ,default ="")] = str
-        # 将 PASSWORD 字段替换为多行文本选择器，方便用户粘贴一大段 Raw 报文
-        data_schema[vol.Required(CONF_PASSWORD ,default ="")] = TextSelector(TextSelectorConfig(multiline=True))
+        data_schema[vol.Required(CONF_USERNAME, default="")] = str
+        data_schema[vol.Required(CONF_PASSWORD, default="")] = TextSelector(TextSelectorConfig(multiline=True))
         data_schema[vol.Required(CONF_WEB_HOST, default="")] = vol.All(str, vol.In(WEBHOST))
 
         return self.async_show_form(
@@ -886,32 +749,24 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
             if host == entry.data.get(CONF_NAME):
                 return True
 
+
 class OptionsFlow(config_entries.OptionsFlow):
     """Config flow options for cloud."""
 
     def __init__(self, config_entry):
         """Initialize cloud options flow."""
-        #self._config_entry = config_entry
         self._conf_app_id: str | None = None
         self._config = dict(config_entry.data)
+        self._errors = {}
 
     async def async_step_init(self, user_input=None):
         """Manage the options."""
         return await self.async_step_user()
-        
-    def update_password_from_user_input(self, entry_password: str | None, user_input: dict[str, any]) -> dict[str, any]:
-        """Update the password if the entry has been updated.
 
-        As we want to avoid reflecting the stored password in the UI,
-        we replace the suggested value in the UI with a sentinel,
-        and we change it back here if it was changed.
-        """
+    def update_password_from_user_input(self, entry_password: str | None, user_input: dict[str, any]) -> dict[str, any]:
+        """Avoid reflecting stored password in UI via sentinel replacement."""
         substituted_used_data = dict(user_input)
-        # Take out the password submitted
         user_password: str | None = substituted_used_data.pop(CONF_PASSWORD, None)
-        # Only add the password if it has changed.
-        # If the sentinel password is submitted, we replace that with our current
-        # password from the config entry data.
         password_changed = user_password is not None and user_password != PWD_NOT_CHANGED
         password = user_password if password_changed else entry_password
         substituted_used_data[CONF_PASSWORD] = password
@@ -919,47 +774,70 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_user(self, user_input=None):
         """Handle a flow initialized by the user."""
+        self._errors = {}
+        webhost = self.config_entry.data.get(CONF_WEB_HOST)
+
         if user_input is not None:
-            updated_user_input = self.update_password_from_user_input(self._config.get("password"), user_input)
-            updated_data = dict(self.config_entry.data)
-            updated_data[CONF_PASSWORD] = updated_user_input.pop(CONF_PASSWORD)
-            updated_options = dict(self.config_entry.options)
-            updated_options.pop(CONF_PASSWORD, None)
-            if self.config_entry.data.get(CONF_WEB_HOST) == "tuqiang123.com":
-                charge_devices = [str(device) for device in self.config_entry.data.get(CONF_DEVICES, [])]
-                for imei in charge_devices:
-                    value = updated_user_input.pop(
-                        imei,
-                        self.config_entry.options.get(CHARGE_INTERVAL_PREFIX + imei, 0),
-                    )
-                    self._config.pop(imei, None)
-                    updated_options.pop(imei, None)
-                    try:
-                        if isinstance(value, bool):
-                            raise ValueError
-                        days = int(value)
-                    except (TypeError, ValueError):
-                        days = 0
-                    if 0 < days <= 365:
-                        updated_options[CHARGE_INTERVAL_PREFIX + imei] = days
-                    else:
-                        updated_options.pop(CHARGE_INTERVAL_PREFIX + imei, None)
-                for key in list(updated_options):
-                    if str(key).startswith(CHARGE_INTERVAL_PREFIX) and str(key)[len(CHARGE_INTERVAL_PREFIX):] not in charge_devices:
-                        updated_options.pop(key)
-            updated_options.update(updated_user_input)
-            if updated_data != self.config_entry.data:
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    data=updated_data,
+            cutoff_v = float(user_input.get(CONF_LOW_VOLT_CUTOFF, 0.0) or 0.0)
+            recover_v = float(user_input.get(CONF_LOW_VOLT_RECOVER, 0.0) or 0.0)
+
+            if webhost == "gps_mqtt" and cutoff_v > 0 and recover_v > 0 and recover_v <= cutoff_v:
+                self._errors["base"] = "invalid_low_volt_recover"
+            else:
+                updated_user_input = self.update_password_from_user_input(
+                    self.config_entry.data.get(CONF_PASSWORD), user_input
                 )
-            return self.async_create_entry(title="", data=updated_options)
-            
-        listoptions = []  
-        for deviceconfig in self.config_entry.data.get(CONF_DEVICES,[]):
+                new_password = updated_user_input.pop(CONF_PASSWORD)
+                password_changed = new_password != self.config_entry.data.get(CONF_PASSWORD)
+
+                if password_changed:
+                    new_data = dict(self.config_entry.data)
+                    new_data[CONF_PASSWORD] = new_password
+                    self.hass.config_entries.async_update_entry(
+                        self.config_entry,
+                        data=new_data,
+                    )
+
+                updated_options = dict(self.config_entry.options)
+                updated_options.pop(CONF_PASSWORD, None)
+
+                if webhost == "tuqiang123.com":
+                    charge_devices = [str(device) for device in self.config_entry.data.get(CONF_DEVICES, [])]
+                    for imei in charge_devices:
+                        value = updated_user_input.pop(
+                            imei,
+                            self.config_entry.options.get(CHARGE_INTERVAL_PREFIX + imei, 0),
+                        )
+                        self._config.pop(imei, None)
+                        updated_options.pop(imei, None)
+                        try:
+                            if isinstance(value, bool):
+                                raise ValueError
+                            days = int(value)
+                        except (TypeError, ValueError):
+                            days = 0
+                        if 0 < days <= 365:
+                            updated_options[CHARGE_INTERVAL_PREFIX + imei] = days
+                        else:
+                            updated_options.pop(CHARGE_INTERVAL_PREFIX + imei, None)
+                    for key in list(updated_options):
+                        if str(key).startswith(CHARGE_INTERVAL_PREFIX) and str(key)[len(CHARGE_INTERVAL_PREFIX):] not in charge_devices:
+                            updated_options.pop(key)
+
+                # 将表单其余选项合并进 updated_options，确保充电周期与通用选项均被保存
+                updated_options.update(updated_user_input)
+
+                options_changed = updated_options != dict(self.config_entry.options)
+                if password_changed and not options_changed:
+                    await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+
+                return self.async_create_entry(title="", data=updated_options)
+
+        listoptions = []
+        for deviceconfig in self.config_entry.data.get(CONF_DEVICES, []):
             listoptions.append({"value": deviceconfig, "label": deviceconfig})
-        
-        if self.config_entry.data.get(CONF_WEB_HOST) == "tuqiang123.com":
+
+        if webhost == "tuqiang123.com":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
@@ -973,8 +851,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_YESTERDAY_DIS, "label": "yesterday_dis"},
                 {"value": KEY_MONTH_DIS, "label": "month_dis"},
                 {"value": KEY_YEAR_DIS, "label": "year_dis"},
-                {"value": KEY_CHARGE_DURATION, "label": "上次充满电时间"},
-                {"value": KEY_CHARGE_DISTANCE, "label": "距上次充满电行驶距离"},
+                {"value": KEY_CHARGE_DURATION, "label": "charge_duration"},
+                {"value": KEY_CHARGE_DISTANCE, "label": "charge_distance"},
             ]
             SWITCHSLIST = [
                 {"value": "defence", "label": "defence"},
@@ -982,27 +860,25 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": "open_lock", "label": "open_lock"},
             ]
             BUTTONSLIST = [
-                {"value": "nowtrack", "label": "nowtrack"}
+                {"value": "nowtrack", "label": "nowtrack"},
             ]
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "hellobike.com":
+        elif webhost == "hellobike.com":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
                 {"value": KEY_ADDRESS, "label": "address"},
                 {"value": KEY_STATUS, "label": "status"},
                 {"value": KEY_ACC, "label": "acc"},
-                {"value": KEY_BATTERY, "label": "powbattery"}
+                {"value": KEY_BATTERY, "label": "powbattery"},
             ]
-            
             SWITCHSLIST = [
                 {"value": "defence", "label": "defence"},
                 {"value": "open_lock", "label": "open_lock"},
             ]
-            
             BUTTONSLIST = [
-                {"value": "bell", "label": "bell"}
+                {"value": "bell", "label": "bell"},
             ]
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "gooddriver.cn":
+        elif webhost == "gooddriver.cn":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
@@ -1010,24 +886,22 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_SPEED, "label": "speed"},
                 {"value": KEY_STATUS, "label": "status"},
                 {"value": KEY_TOTALKM, "label": "totalkm"},
-                {"value": KEY_ACC, "label": "acc"}
+                {"value": KEY_ACC, "label": "acc"},
             ]
-            
-            SWITCHSLIST = []            
+            SWITCHSLIST = []
             BUTTONSLIST = []
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "cmobd.com":
+        elif webhost == "cmobd.com":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
                 {"value": KEY_ADDRESS, "label": "address"},
                 {"value": KEY_SPEED, "label": "speed"},
                 {"value": KEY_STATUS, "label": "status"},
-                {"value": KEY_ACC, "label": "acc"}
+                {"value": KEY_ACC, "label": "acc"},
             ]
-            
-            SWITCHSLIST = []            
+            SWITCHSLIST = []
             BUTTONSLIST = []
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "auto.amap.com":
+        elif webhost == "auto.amap.com":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
@@ -1038,24 +912,24 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_ADDRESS, "label": "address"},
                 {"value": KEY_STATUS, "label": "status"},
             ]
-            
-            SWITCHSLIST = []            
+            SWITCHSLIST = []
             BUTTONSLIST = []
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "macless_haystack":
+        elif webhost == "macless_haystack":
             SENSORSLIST = [
                 {"value": KEY_LASTSEEN, "label": "lastseen"},
                 {"value": KEY_ADDRESS, "label": "address"},
                 {"value": KEY_STATUS, "label": "status"},
                 {"value": KEY_BATTERY_STATUS, "label": "battery_status"},
             ]
-            
-            SWITCHSLIST = []            
+            SWITCHSLIST = []
             BUTTONSLIST = []
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "gps_mqtt":
+        elif webhost == "gps_mqtt":
             SENSORSLIST = [
                 {"value": KEY_PARKING_TIME, "label": "parkingtime"},
                 {"value": KEY_LASTSTOPTIME, "label": "laststoptime"},
                 {"value": KEY_LASTRUNTIME, "label": "lastruntime"},
+                {"value": KEY_LASTONLINETIME, "label": "lastonlinetime"},
+                {"value": KEY_LASTOFFLINETIME, "label": "lastofflinetime"},
                 {"value": KEY_ADDRESS, "label": "address"},
                 {"value": KEY_SPEED, "label": "speed"},
                 {"value": KEY_TOTALKM, "label": "totalkm"},
@@ -1063,34 +937,37 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_ACC, "label": "acc"},
                 {"value": KEY_RUNORSTOP, "label": "runorstop"},
                 {"value": KEY_SHAKE, "label": "shake"},
-                {"value": KEY_BATTERY, "label": "powbattery"}
+                {"value": KEY_BATTERY, "label": "powbattery"},
+                {"value": KEY_SLEEP_MODE, "label": "sleep_mode"},
+                {"value": KEY_LOW_VOLTAGE, "label": "low_voltage"},
+                {"value": KEY_OFFLINE_REASON, "label": "offline_reason"},
             ]
-            
             SWITCHSLIST = [
                 {"value": "open_lock", "label": "open_lock"},
-            ]            
+                {"value": "open_lock2", "label": "open_lock2"},
+            ]
             BUTTONSLIST = [
                 {"value": "nowtrack", "label": "nowtrack"},
-                {"value": "reboot", "label": "reboot"}
+                {"value": "reboot", "label": "reboot"},
             ]
-        elif self.config_entry.data.get(CONF_WEB_HOST) == "niu.com":
+        elif webhost == "niu.com":
             SENSORSLIST = [
-                {"value": KEY_BATTERY, "label": "powbattery"},          # 电量百分比
-                {"value": KEY_BATTERY_STATUS, "label": "battery_status"}, # 充电状态
-                {"value": KEY_PARKING_TIME, "label": "parkingtime"},    # 停车时长
-                {"value": KEY_LASTSEEN, "label": "lastseen"},           # 最后通讯时间
-                {"value": KEY_TOTALKM, "label": "totalkm"},             # 总里程
-                {"value": KEY_SPEED, "label": "speed"},                 # 速度
-                {"value": KEY_STATUS, "label": "status"},               # 状态(停车/行驶/离线)
-                {"value": KEY_ACC, "label": "acc"},                     # ACC状态(已锁车/已开锁)
-                {"value": KEY_RUNORSTOP, "label": "runorstop"},         # 运动状态
-                {"value": KEY_ADDRESS, "label": "address"}              # 地址
+                {"value": KEY_BATTERY, "label": "powbattery"},
+                {"value": KEY_BATTERY_STATUS, "label": "battery_status"},
+                {"value": KEY_PARKING_TIME, "label": "parkingtime"},
+                {"value": KEY_LASTSEEN, "label": "lastseen"},
+                {"value": KEY_TOTALKM, "label": "totalkm"},
+                {"value": KEY_SPEED, "label": "speed"},
+                {"value": KEY_STATUS, "label": "status"},
+                {"value": KEY_ACC, "label": "acc"},
+                {"value": KEY_RUNORSTOP, "label": "runorstop"},
+                {"value": KEY_ADDRESS, "label": "address"},
             ]
             SWITCHSLIST = [
-                {"value": "open_lock", "label": "open_lock (ACC Power)"} 
+                {"value": "open_lock", "label": "open_lock (ACC Power)"},
             ]
             BUTTONSLIST = [
-                {"value": "openseat", "label": "openseat"}
+                {"value": "openseat", "label": "openseat"},
             ]
         else:
             SENSORSLIST = [
@@ -1101,13 +978,13 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_TOTALKM, "label": "totalkm"},
                 {"value": KEY_STATUS, "label": "status"},
                 {"value": KEY_ACC, "label": "acc"},
-                {"value": KEY_BATTERY, "label": "powbattery"}
+                {"value": KEY_BATTERY, "label": "powbattery"},
             ]
             SWITCHSLIST = []
             BUTTONSLIST = []
-                
+
         option_schema = {}
-        if self.config_entry.data.get(CONF_WEB_HOST) == "tuqiang123.com":
+        if webhost == "tuqiang123.com":
             option_schema[
                 vol.Optional(
                     CONF_POSITION_DISTANCE,
@@ -1126,103 +1003,152 @@ class OptionsFlow(config_entries.OptionsFlow):
                     )
                 ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=365))
 
-        return self.async_show_form(
-            step_id="user",            
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_PASSWORD, default=PWD_NOT_CHANGED): TextSelector(TextSelectorConfig(multiline=True)),
-                    vol.Optional(
-                        CONF_DEVICE_IMEI, 
-                        default=self.config_entry.options.get(CONF_DEVICE_IMEI,[])): SelectSelector(
-                        SelectSelectorConfig(
-                            options=listoptions,
-                            multiple=True,translation_key=CONF_DEVICE_IMEI
-                            )
-                    ),
-                    vol.Optional(
-                        CONF_UPDATE_INTERVAL,
-                        default=self.config_entry.options.get(CONF_UPDATE_INTERVAL, 60),
-                    ): vol.All(vol.Coerce(int), vol.Range(min=10, max=3600)), 
-                    vol.Optional(
-                        CONF_GPS_CONVER,
-                        default=self.config_entry.options.get(CONF_GPS_CONVER,"wgs84")
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=[
-                                {"value": "wgs84", "label": "wgs84"},
-                                {"value": "gcj02", "label": "gcj02"},
-                                {"value": "bd09", "label": "bd09"}
-                            ],
-                            multiple=False,translation_key=CONF_GPS_CONVER
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_ATTR_SHOW,
-                        default=self.config_entry.options.get(CONF_ATTR_SHOW, True),
-                    ): bool,
-                    vol.Optional(
-                        CONF_WITH_MAP_CARD, 
-                        default=self.config_entry.options.get(CONF_WITH_MAP_CARD,"none")
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=[
-                                {"value": "none", "label": "none"},
-                                {"value": "baidu-map", "label": "baidu-map"},
-                                {"value": "gaode-map", "label": "gaode-map"},
-                            ], 
-                            multiple=False,translation_key=CONF_WITH_MAP_CARD
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_SENSORS, 
-                        default=self.config_entry.options.get(CONF_SENSORS,[])
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=SENSORSLIST,
-                            multiple=True,translation_key=CONF_SENSORS
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_SWITCHS, 
-                        default=self.config_entry.options.get(CONF_SWITCHS,[])
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=SWITCHSLIST,
-                            multiple=True,translation_key=CONF_SWITCHS
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_BUTTONS, 
-                        default=self.config_entry.options.get(CONF_BUTTONS,[])
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=BUTTONSLIST,
-                            multiple=True,translation_key=CONF_BUTTONS
-                        )
-                    ),
-                    **option_schema,
-                    vol.Optional(
-                        CONF_ADDRESSAPI, 
-                        default=self.config_entry.options.get(CONF_ADDRESSAPI,"none")
-                    ): SelectSelector(
-                        SelectSelectorConfig(
-                            options=[
-                                {"value": "none", "label": "none"},
-                                {"value": "gaode", "label": "gaode"},
-                                {"value": "baidu", "label": "baidu"},
-                                {"value": "tencent", "label": "tencent"}
-                            ], 
-                            multiple=False,translation_key=CONF_ADDRESSAPI
-                        )
-                    ),
-                    vol.Optional(
-                        CONF_ADDRESSAPI_KEY, 
-                        default=self.config_entry.options.get(CONF_ADDRESSAPI_KEY,"")
-                    ): str, 
-                    vol.Optional(
-                        CONF_PRIVATE_KEY, 
-                        default=self.config_entry.options.get(CONF_PRIVATE_KEY,"")
-                    ): str,
-                }
+        schema_dict = {
+            vol.Required(CONF_PASSWORD, default=PWD_NOT_CHANGED): TextSelector(TextSelectorConfig(multiline=True)),
+            vol.Optional(
+                CONF_DEVICE_IMEI,
+                default=self.config_entry.options.get(CONF_DEVICE_IMEI, []),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=listoptions,
+                    multiple=True,
+                    translation_key=CONF_DEVICE_IMEI,
+                )
             ),
+            vol.Optional(
+                CONF_UPDATE_INTERVAL,
+                default=self.config_entry.options.get(CONF_UPDATE_INTERVAL, 60),
+            ): vol.All(vol.Coerce(int), vol.Range(min=10, max=3600)),
+            vol.Optional(
+                CONF_GPS_CONVER,
+                default=self.config_entry.options.get(CONF_GPS_CONVER, "wgs84"),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        {"value": "wgs84", "label": "wgs84"},
+                        {"value": "gcj02", "label": "gcj02"},
+                        {"value": "bd09", "label": "bd09"},
+                    ],
+                    multiple=False,
+                    translation_key=CONF_GPS_CONVER,
+                )
+            ),
+            vol.Optional(
+                CONF_ATTR_SHOW,
+                default=self.config_entry.options.get(CONF_ATTR_SHOW, True),
+            ): bool,
+            vol.Optional(
+                CONF_WITH_MAP_CARD,
+                default=self.config_entry.options.get(CONF_WITH_MAP_CARD, "none"),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        {"value": "none", "label": "none"},
+                        {"value": "baidu-map", "label": "baidu-map"},
+                        {"value": "gaode-map", "label": "gaode-map"},
+                    ],
+                    multiple=False,
+                    translation_key=CONF_WITH_MAP_CARD,
+                )
+            ),
+            vol.Optional(
+                CONF_SENSORS,
+                default=self.config_entry.options.get(CONF_SENSORS, []),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=SENSORSLIST,
+                    multiple=True,
+                    translation_key=CONF_SENSORS,
+                )
+            ),
+            vol.Optional(
+                CONF_SWITCHS,
+                default=self.config_entry.options.get(CONF_SWITCHS, []),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=SWITCHSLIST,
+                    multiple=True,
+                    translation_key=CONF_SWITCHS,
+                )
+            ),
+            vol.Optional(
+                CONF_BUTTONS,
+                default=self.config_entry.options.get(CONF_BUTTONS, []),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=BUTTONSLIST,
+                    multiple=True,
+                    translation_key=CONF_BUTTONS,
+                )
+            ),
+            **option_schema,
+            vol.Optional(
+                CONF_UPDATE_ADDRESSDISTANCE,
+                default=self.config_entry.options.get(CONF_UPDATE_ADDRESSDISTANCE, 50),
+            ): vol.All(vol.Coerce(int), vol.Range(min=10, max=10000)),
+            vol.Optional(
+                CONF_ADDRESSAPI,
+                default=self.config_entry.options.get(CONF_ADDRESSAPI, "none"),
+            ): SelectSelector(
+                SelectSelectorConfig(
+                    options=[
+                        {"value": "none", "label": "none"},
+                        {"value": "gaode", "label": "gaode"},
+                        {"value": "baidu", "label": "baidu"},
+                        {"value": "tencent", "label": "tencent"},
+                    ],
+                    multiple=False,
+                    translation_key=CONF_ADDRESSAPI,
+                )
+            ),
+            vol.Optional(
+                CONF_ADDRESSAPI_KEY,
+                default=self.config_entry.options.get(CONF_ADDRESSAPI_KEY, ""),
+            ): str,
+            vol.Optional(
+                CONF_PRIVATE_KEY,
+                default=self.config_entry.options.get(CONF_PRIVATE_KEY, ""),
+            ): str,
+        }
+
+        if webhost == "gps_mqtt":
+            schema_dict[
+                vol.Optional(
+                    CONF_LOW_VOLT_CUTOFF,
+                    default=float(self.config_entry.options.get(CONF_LOW_VOLT_CUTOFF, 0.0)),
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=0.0,
+                    max=150.0,
+                    step=0.1,
+                    unit_of_measurement="V",
+                    mode=NumberSelectorMode.BOX,
+                )
+            )
+            schema_dict[
+                vol.Optional(
+                    CONF_LOW_VOLT_RECOVER,
+                    default=float(self.config_entry.options.get(CONF_LOW_VOLT_RECOVER, 0.0)),
+                )
+            ] = NumberSelector(
+                NumberSelectorConfig(
+                    min=0.0,
+                    max=160.0,
+                    step=0.1,
+                    unit_of_measurement="V",
+                    mode=NumberSelectorMode.BOX,
+                )
+            )
+            schema_dict[
+                vol.Optional(
+                    CONF_LOW_VOLT_FLYMODE,
+                    default=bool(self.config_entry.options.get(CONF_LOW_VOLT_FLYMODE, False)),
+                )
+            ] = bool
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=vol.Schema(schema_dict),
+            errors=self._errors,
         )
