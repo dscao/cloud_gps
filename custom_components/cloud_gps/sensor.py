@@ -1,11 +1,14 @@
 """sensor Entities."""
 import logging
+import math
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.device_registry import DeviceEntryType
+from homeassistant.helpers import entity_registry as er
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
+    SensorStateClass,
 )
 from homeassistant.core import callback
 
@@ -36,6 +39,8 @@ from .const import (
     KEY_YESTERDAY_DIS,
     KEY_MONTH_DIS,
     KEY_YEAR_DIS,
+    KEY_CHARGE_DURATION,
+    KEY_CHARGE_DISTANCE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -76,12 +81,14 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="speed",
         native_unit_of_measurement="km/h",
         device_class=SensorDeviceClass.SPEED,
+        state_class=SensorStateClass.MEASUREMENT,
     ),
     SensorEntityDescription(
         key=KEY_TOTALKM,
         name="totalkm",
         native_unit_of_measurement="km",
         device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL_INCREASING,
     ),
     SensorEntityDescription(
         key=KEY_STATUS,
@@ -108,6 +115,7 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="powbattery",
         native_unit_of_measurement="V",
         device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
         icon="mdi:car-battery",
     ),
     SensorEntityDescription(
@@ -140,6 +148,7 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="today_dis",
         native_unit_of_measurement="km",
         device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL,
         icon="mdi:map-marker-distance",
     ),
     SensorEntityDescription(
@@ -147,6 +156,7 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="yesterday_dis",
         native_unit_of_measurement="km",
         device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL,
         icon="mdi:map-marker-distance",
     ),
     SensorEntityDescription(
@@ -154,6 +164,7 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="month_dis",
         native_unit_of_measurement="km",
         device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL,
         icon="mdi:map-marker-distance",
     ),
     SensorEntityDescription(
@@ -161,7 +172,21 @@ SENSOR_TYPES: tuple[SensorEntityDescription, ...] = (
         name="year_dis",
         native_unit_of_measurement="km",
         device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL,
         icon="mdi:map-marker-distance",
+    ),
+    SensorEntityDescription(
+        key=KEY_CHARGE_DURATION,
+        name="charge_duration",
+        icon="mdi:battery-clock",
+    ),
+    SensorEntityDescription(
+        key=KEY_CHARGE_DISTANCE,
+        name="charge_distance",
+        native_unit_of_measurement="km",
+        device_class=SensorDeviceClass.DISTANCE,
+        state_class=SensorStateClass.TOTAL,
+        icon="mdi:battery-arrow-up-outline",
     ),
 )
 
@@ -175,9 +200,35 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     webhost = config_entry.data[CONF_WEB_HOST]
     enabled_sensors = [s for s in config_entry.options.get(CONF_SENSORS, []) if s in SENSOR_TYPES_KEYS]
 
+    entity_registry = er.async_get(hass) if webhost == "tuqiang123.com" else None
+
     for coordinatordata in coordinator.data:
         sensors = []
-        for sensor_type in enabled_sensors:
+        charge_tracking_enabled = (
+            webhost == "tuqiang123.com"
+            and coordinator.charge_tracking_enabled(coordinatordata)
+        )
+        device_sensors = [
+            sensor_type
+            for sensor_type in enabled_sensors
+            if sensor_type not in (KEY_CHARGE_DURATION, KEY_CHARGE_DISTANCE)
+            or charge_tracking_enabled
+        ]
+        if charge_tracking_enabled:
+            for charge_sensor in (KEY_CHARGE_DURATION, KEY_CHARGE_DISTANCE):
+                if charge_sensor not in device_sensors:
+                    device_sensors.append(charge_sensor)
+        elif entity_registry is not None:
+            location_key = coordinator.data[coordinatordata].get("location_key")
+            if location_key:
+                for charge_sensor in (KEY_CHARGE_DURATION, KEY_CHARGE_DISTANCE):
+                    entity_id = entity_registry.async_get_entity_id(
+                        "sensor", DOMAIN, f"{location_key}-{charge_sensor}"
+                    )
+                    if entity_id:
+                        entity_registry.async_remove(entity_id)
+
+        for sensor_type in device_sensors:
             sensors.append(
                 CloudGPSSensorEntity(webhost, coordinatordata, SENSOR_TYPES_MAP[sensor_type], coordinator)
             )
@@ -243,6 +294,17 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
             self._load_state()
             self.async_write_ha_state()
 
+    @staticmethod
+    def _numeric_state(value):
+        """Return a finite numeric sensor state, or None for invalid source data."""
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
     def _load_state(self):
         """Load state from coordinator data."""
         device_data = self.coordinator.data.get(self._imei)
@@ -252,6 +314,11 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
 
         attrs = device_data.get("attrs", {})
         key = self.entity_description.key
+
+        if not isinstance(attrs, dict):
+            self._state = None
+            self._attrs = {} if key == KEY_CHARGE_DURATION else {"querytime": None}
+            return
 
         if key == KEY_PARKING_TIME:
             self._state = attrs.get("parkingtime")
@@ -268,9 +335,10 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
         elif key == KEY_ADDRESS:
             self._state = attrs.get("address")
         elif key == KEY_SPEED:
-            self._state = float(attrs.get("speed", 0))
+            self._state = self._numeric_state(attrs.get("speed"))
         elif key == KEY_TOTALKM:
-            self._state = round(float(attrs.get("totalKm", 0)), 2)
+            total_km = self._numeric_state(attrs.get("totalKm"))
+            self._state = round(total_km, 2) if total_km is not None else None
         elif key == KEY_ACC:
             self._state = attrs.get("acc")
         elif key == KEY_RUNORSTOP:
@@ -278,7 +346,7 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
         elif key == KEY_SHAKE:
             self._state = attrs.get("shake")
         elif key == KEY_BATTERY:
-            self._state = float(attrs.get("powbatteryvoltage", 0))
+            self._state = self._numeric_state(attrs.get("powbatteryvoltage"))
         elif key == KEY_BATTERY_STATUS:
             self._state = attrs.get("battery_status")
         elif key == KEY_SLEEP_MODE:
@@ -290,13 +358,21 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
         elif key == KEY_STATUS:
             self._state = device_data.get("status")
         elif key == KEY_TODAY_DIS:
-            self._state = attrs.get("today_dis")
+            self._state = self._numeric_state(attrs.get("today_dis"))
         elif key == KEY_YESTERDAY_DIS:
-            self._state = attrs.get("yesterday_dis")
+            self._state = self._numeric_state(attrs.get("yesterday_dis"))
         elif key == KEY_MONTH_DIS:
-            self._state = attrs.get("month_dis")
+            self._state = self._numeric_state(attrs.get("month_dis"))
         elif key == KEY_YEAR_DIS:
-            self._state = attrs.get("year_dis")
+            self._state = self._numeric_state(attrs.get("year_dis"))
+        elif key == KEY_CHARGE_DURATION:
+            self._state = attrs.get("charge_duration")
+        elif key == KEY_CHARGE_DISTANCE:
+            self._state = self._numeric_state(attrs.get("charge_distance"))
+
+        if key == KEY_CHARGE_DURATION:
+            self._attrs = {}
+            return
 
         extra = {"querytime": attrs.get("querytime")}
         if key == KEY_BATTERY and "lv_sync_status" in attrs:

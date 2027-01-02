@@ -41,11 +41,12 @@
           "addressapi": "地址获取接口，使用 API 前请您先注册: [高德账号web服务key](https://lbs.amap.com/dev/key) , [百度账号服务端AK](https://lbsyun.baidu.com/apiconsole/key)  , [腾讯WebServiceAPI Key](https://lbs.qq.com/dev/console/application/mine) 。",
           "api_key": "接口密钥，为空时不获取地址。",
           "private_key": "私钥值，数字签名时填写，否则留空。",
+          "position_distance": "位置过滤(米)：位置变化小于该值时不更新实体经纬度，0 关闭。ACC 变化同样受此距离限制",
           "low_volt_cutoff": "欠压保护阈值（V，0=关闭；12V车建议11.6，24V建议23.2，48V建议42.0）",
           "low_volt_recover": "欠压恢复电压（V，0=自动在阈值上浮约5%）",
           "low_volt_flymode": "欠压保护时开启飞行模式断4G（开启前请先关闭DTU平台无网自动重启）"
         },
-        "description": "更多设置，座标系：途强/中移行车卫士/gps_mqtt-WGS84，高德/优驾/哈啰/小牛-国测局。"
+        "description": "更多设置，座标系：途强/中移行车卫士/gps_mqtt-WGS84，高德/优驾/哈啰/小牛-国测局。途强在线：每个 IMEI 输入框填写预计充电周期（天），大于 0 后自动创建充电统计实体，0 关闭。"
       }
     }
   },
@@ -88,7 +89,9 @@
         "today_dis": "今日里程",
         "yesterday_dis": "昨日里程",
         "month_dis": "本月里程",
-        "year_dis": "今年里程"
+        "year_dis": "今年里程",
+        "charge_duration": "上次充满电时间",
+        "charge_distance": "距上次充满电行驶距离"
       }
     },
     "switchs": {
@@ -510,6 +513,17 @@
       },
       "year_dis": {
         "name": "今年里程",
+        "state_attributes": {
+          "querytime": {
+            "name": "查询时间"
+          }
+        }
+      },
+      "charge_duration": {
+        "name": "上次充满电时间"
+      },
+      "charge_distance": {
+        "name": "距上次充满电行驶距离",
         "state_attributes": {
           "querytime": {
             "name": "查询时间"

@@ -56,6 +56,8 @@ from .const import (
     KEY_LOW_VOLTAGE,
     KEY_OFFLINE_REASON,
     CONF_UPDATE_ADDRESSDISTANCE,
+    CONF_POSITION_DISTANCE,
+    CHARGE_INTERVAL_PREFIX,
     CONF_ADDRESSAPI,
     CONF_ADDRESSAPI_KEY,
     CONF_PRIVATE_KEY,
@@ -64,6 +66,8 @@ from .const import (
     KEY_YESTERDAY_DIS,
     KEY_MONTH_DIS,
     KEY_YEAR_DIS,
+    KEY_CHARGE_DURATION,
+    KEY_CHARGE_DISTANCE,
 )
 
 USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
@@ -794,11 +798,40 @@ class OptionsFlow(config_entries.OptionsFlow):
                         data=new_data,
                     )
 
-                options_changed = updated_user_input != dict(self.config_entry.options)
+                updated_options = dict(self.config_entry.options)
+                updated_options.pop(CONF_PASSWORD, None)
+
+                if webhost == "tuqiang123.com":
+                    charge_devices = [str(device) for device in self.config_entry.data.get(CONF_DEVICES, [])]
+                    for imei in charge_devices:
+                        value = updated_user_input.pop(
+                            imei,
+                            self.config_entry.options.get(CHARGE_INTERVAL_PREFIX + imei, 0),
+                        )
+                        self._config.pop(imei, None)
+                        updated_options.pop(imei, None)
+                        try:
+                            if isinstance(value, bool):
+                                raise ValueError
+                            days = int(value)
+                        except (TypeError, ValueError):
+                            days = 0
+                        if 0 < days <= 365:
+                            updated_options[CHARGE_INTERVAL_PREFIX + imei] = days
+                        else:
+                            updated_options.pop(CHARGE_INTERVAL_PREFIX + imei, None)
+                    for key in list(updated_options):
+                        if str(key).startswith(CHARGE_INTERVAL_PREFIX) and str(key)[len(CHARGE_INTERVAL_PREFIX):] not in charge_devices:
+                            updated_options.pop(key)
+
+                # 将表单其余选项合并进 updated_options，确保充电周期与通用选项均被保存
+                updated_options.update(updated_user_input)
+
+                options_changed = updated_options != dict(self.config_entry.options)
                 if password_changed and not options_changed:
                     await self.hass.config_entries.async_reload(self.config_entry.entry_id)
 
-                return self.async_create_entry(title="", data=updated_user_input)
+                return self.async_create_entry(title="", data=updated_options)
 
         listoptions = []
         for deviceconfig in self.config_entry.data.get(CONF_DEVICES, []):
@@ -818,6 +851,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_YESTERDAY_DIS, "label": "yesterday_dis"},
                 {"value": KEY_MONTH_DIS, "label": "month_dis"},
                 {"value": KEY_YEAR_DIS, "label": "year_dis"},
+                {"value": KEY_CHARGE_DURATION, "label": "charge_duration"},
+                {"value": KEY_CHARGE_DISTANCE, "label": "charge_distance"},
             ]
             SWITCHSLIST = [
                 {"value": "defence", "label": "defence"},
@@ -948,6 +983,26 @@ class OptionsFlow(config_entries.OptionsFlow):
             SWITCHSLIST = []
             BUTTONSLIST = []
 
+        option_schema = {}
+        if webhost == "tuqiang123.com":
+            option_schema[
+                vol.Optional(
+                    CONF_POSITION_DISTANCE,
+                    default=self.config_entry.options.get(CONF_POSITION_DISTANCE, 0),
+                )
+            ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=10000))
+            for imei in self.config_entry.data.get(CONF_DEVICES, []):
+                imei = str(imei)
+                option_schema[
+                    vol.Optional(
+                        imei,
+                        default=self.config_entry.options.get(
+                            CHARGE_INTERVAL_PREFIX + imei,
+                            self._config.get(CHARGE_INTERVAL_PREFIX + imei, 0),
+                        ),
+                    )
+                ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=365))
+
         schema_dict = {
             vol.Required(CONF_PASSWORD, default=PWD_NOT_CHANGED): TextSelector(TextSelectorConfig(multiline=True)),
             vol.Optional(
@@ -1026,6 +1081,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                     translation_key=CONF_BUTTONS,
                 )
             ),
+            **option_schema,
             vol.Optional(
                 CONF_UPDATE_ADDRESSDISTANCE,
                 default=self.config_entry.options.get(CONF_UPDATE_ADDRESSDISTANCE, 50),

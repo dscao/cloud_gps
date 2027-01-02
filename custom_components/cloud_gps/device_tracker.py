@@ -114,9 +114,17 @@ class CloudGPSEntity(RestoreEntity, TrackerEntity):
     def extra_state_attributes(self):
         return self._attrs
 
+    def _position_filtered(self):
+        """位置被距离阈值过滤时为 True（仅途强在线会设置该标记）。"""
+        data = self.coordinator.data.get(self._imei) or {}
+        return bool(data.get("position_filtered")) and self._last_state["latitude"] is not None
+
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator (supports immediate MQTT push)."""
+        if self._position_filtered():
+            _LOGGER.debug("%s 位置变化小于阈值，跳过状态写入", self._imei)
+            return
         self._load_state()
         self.async_write_ha_state()
 
@@ -147,6 +155,7 @@ class CloudGPSEntity(RestoreEntity, TrackerEntity):
             self.coordinator.async_add_listener(self._handle_coordinator_update)
         )
 
+        # 首次挂载始终写入一次初始状态，避免新实体卡在 unknown
         if self.coordinator.data.get(self._imei):
             self._load_state()
             self.async_write_ha_state()

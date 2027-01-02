@@ -41,11 +41,12 @@
           "addressapi": "Address acquisition interface. Please register first before using API: [Gaode account web service key](https://lbs.amap.com/dev/key) , [Baidu account server-side AK](https://lbsyun.baidu.com/apiconsole/key)  , [Tencent WebServiceAPI Key](https://lbs.qq.com/dev/console/application/mine).",
           "api_key": "Interface key, leave blank if not acquiring address.",
           "private_key": "Private key value, fill in when using digital signature, otherwise leave blank.",
+          "position_distance": "Position filter (m): skip position updates smaller than this, 0 disables. ACC changes are also subject to this distance",
           "low_volt_cutoff": "Low-voltage cutoff (V, 0=off; e.g. 11.6 for 12V, 23.2 for 24V, 42.0 for 48V)",
           "low_volt_recover": "Low-voltage recovery (V, 0=auto +5% hysteresis)",
           "low_volt_flymode": "Enable airplane mode on low-voltage sleep (disable DTU offline auto-reboot first)"
         },
-        "description": "More settings, coordinate system: Tuqiang/CMOBD/gps_mqtt-WGS84, Gaode/GoodDriver/Hello/Niu-GCJ02."
+        "description": "More settings, coordinate system: Tuqiang/CMOBD/gps_mqtt-WGS84, Gaode/GoodDriver/Hello/Niu-GCJ02. Tuqiang: enter an expected charging interval in days for each IMEI; a value above 0 automatically creates charging-statistics entities, while 0 disables them."
       }
     }
   },
@@ -88,7 +89,9 @@
         "today_dis": "Today Distance",
         "yesterday_dis": "Yesterday Distance",
         "month_dis": "Month Distance",
-        "year_dis": "Year Distance"
+        "year_dis": "Year Distance",
+        "charge_duration": "Last full charge time",
+        "charge_distance": "Distance driven since last full charge"
       }
     },
     "switchs": {
@@ -518,6 +521,17 @@
       },
       "year_dis": {
         "name": "Year Distance",
+        "state_attributes": {
+          "querytime": {
+            "name": "Query Time"
+          }
+        }
+      },
+      "charge_duration": {
+        "name": "Last full charge time"
+      },
+      "charge_distance": {
+        "name": "Distance driven since last full charge",
         "state_attributes": {
           "querytime": {
             "name": "Query Time"
