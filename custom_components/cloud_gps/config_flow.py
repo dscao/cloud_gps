@@ -13,6 +13,7 @@ from homeassistant.helpers.selector import (
     NumberSelectorMode,
     SelectSelector,
     SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
 )
@@ -58,6 +59,9 @@ from .const import (
     CONF_UPDATE_ADDRESSDISTANCE,
     CONF_POSITION_DISTANCE,
     CHARGE_INTERVAL_PREFIX,
+    CONF_CHARGE_FULL_VOLTAGE,
+    CHARGE_FULL_VOLTAGE_PREFIX,
+    CHARGE_STATS_PLATFORMS,
     CONF_ADDRESSAPI,
     CONF_ADDRESSAPI_KEY,
     CONF_PRIVATE_KEY,
@@ -750,6 +754,13 @@ class FlowHandler(config_entries.ConfigFlow, domain=DOMAIN):
                 return True
 
 
+CHARGE_TARGET_IMEI = "charge_target_imei"
+CHARGE_FIELD_INTERVAL = "charge_interval"
+CHARGE_FIELD_FULL_VOLTAGE = "charge_full_voltage"
+CHARGE_FIELD_CONTINUE = "continue_other"
+CHARGE_DONE_SENTINEL = "__save_and_exit__"
+
+
 class OptionsFlow(config_entries.OptionsFlow):
     """Config flow options for cloud."""
 
@@ -757,11 +768,223 @@ class OptionsFlow(config_entries.OptionsFlow):
         """Initialize cloud options flow."""
         self._conf_app_id: str | None = None
         self._config = dict(config_entry.data)
-        self._errors = {}
+        self._options = dict(config_entry.options)
+        self._selected_imei: str | None = None
+        self._charge_modified: bool = False
+        self._errors: dict[str, str] = {}
+
+    def _is_zh_language(self) -> bool:
+        lang = str(getattr(getattr(self.hass, "config", None), "language", "zh-Hans") or "zh-Hans").lower()
+        return lang.startswith("zh")
+
+    def _get_charge_devices(self) -> list[str]:
+        devices = self.config_entry.data.get(CONF_DEVICES, [])
+        if not devices:
+            devices = self._options.get(CONF_DEVICE_IMEI, [])
+        return [str(d) for d in devices if str(d).strip()]
+
+    def _get_device_charge_interval(self, imei: str) -> int:
+        raw = self._options.get(
+            CHARGE_INTERVAL_PREFIX + imei,
+            self._config.get(CHARGE_INTERVAL_PREFIX + imei, 0),
+        )
+        if isinstance(raw, bool):
+            return 0
+        try:
+            days = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return days if 0 < days <= 365 else 0
+
+    def _get_device_charge_full_voltage(self, imei: str) -> float:
+        key = CHARGE_FULL_VOLTAGE_PREFIX + imei
+        if key in self._options:
+            raw = self._options.get(key, 0.0)
+        elif key in self._config:
+            raw = self._config.get(key, 0.0)
+        else:
+            raw = self._options.get(CONF_CHARGE_FULL_VOLTAGE, 0.0)
+        if isinstance(raw, bool):
+            return 0.0
+        try:
+            val = float(raw or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if val <= 0.0:
+            return 0.0
+        return round(min(val, 160.0), 2)
+
+    def _format_charge_device_label(self, imei: str) -> str:
+        days = self._get_device_charge_interval(imei)
+        full_v = self._get_device_charge_full_voltage(imei)
+        enabled_list = [str(d) for d in self._options.get(CONF_DEVICE_IMEI, [])]
+        is_enabled = (not enabled_list) or (imei in enabled_list)
+
+        if self._is_zh_language():
+            status_prefix = "" if is_enabled else "[未启用] "
+            if days <= 0:
+                return f"{status_prefix}{imei}（未开启充电统计 / 燃油车）"
+            if full_v > 0:
+                return f"{status_prefix}{imei}（周期: {days}天 | 满电阈值: {full_v}V）"
+            return f"{status_prefix}{imei}（周期: {days}天 | 自动峰值模式）"
+
+        status_prefix = "" if is_enabled else "[Disabled] "
+        if days <= 0:
+            return f"{status_prefix}{imei} (Off / Fuel vehicle)"
+        if full_v > 0:
+            return f"{status_prefix}{imei} (Interval: {days}d | Full: {full_v}V)"
+        return f"{status_prefix}{imei} (Interval: {days}d | Auto peak mode)"
 
     async def async_step_init(self, user_input=None):
-        """Manage the options."""
+        """Manage the options: show menu for platforms supporting per-IMEI charging stats."""
+        webhost = self.config_entry.data.get(CONF_WEB_HOST)
+        if webhost in CHARGE_STATS_PLATFORMS and self._get_charge_devices():
+            return self.async_show_menu(
+                step_id="init",
+                menu_options=["user", "charge_select"],
+            )
         return await self.async_step_user()
+
+    async def async_step_charge_select(self, user_input=None):
+        """Select which IMEI device to configure charging statistics for."""
+        self._errors = {}
+        devices = self._get_charge_devices()
+        if not devices:
+            return await self.async_step_user()
+
+        # 单设备（如常见单车 gps_mqtt 或单台途强）直接跳过选择页进入配置
+        if len(devices) == 1 and not self._charge_modified:
+            self._selected_imei = devices[0]
+            return await self.async_step_charge_config()
+
+        if user_input is not None:
+            selected = str(user_input.get(CHARGE_TARGET_IMEI, ""))
+            if selected == CHARGE_DONE_SENTINEL:
+                return self.async_create_entry(title="", data=self._options)
+            if selected in devices:
+                self._selected_imei = selected
+                return await self.async_step_charge_config()
+            self._errors["base"] = "invalid_device"
+
+        options = [
+            {"value": imei, "label": self._format_charge_device_label(imei)}
+            for imei in devices
+        ]
+        if self._charge_modified:
+            save_label = (
+                "保存以上所有设备修改并完成"
+                if self._is_zh_language()
+                else "Save all changes and finish"
+            )
+            options.append({"value": CHARGE_DONE_SENTINEL, "label": save_label})
+
+        default_choice = (
+            CHARGE_DONE_SENTINEL
+            if self._charge_modified
+            else (self._selected_imei if self._selected_imei in devices else devices[0])
+        )
+
+        return self.async_show_form(
+            step_id="charge_select",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CHARGE_TARGET_IMEI, default=default_choice): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options,
+                            multiple=False,
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+            errors=self._errors,
+        )
+
+    async def async_step_charge_config(self, user_input=None):
+        """Configure per-IMEI charging interval and full-charge voltage threshold."""
+        self._errors = {}
+        devices = self._get_charge_devices()
+        imei = self._selected_imei or (devices[0] if devices else "")
+        if not imei:
+            return await self.async_step_user()
+
+        multi_device = len(devices) > 1
+
+        if user_input is not None:
+            raw_days = user_input.get(CHARGE_FIELD_INTERVAL, 0)
+            raw_volts = user_input.get(CHARGE_FIELD_FULL_VOLTAGE, 0.0)
+            continue_other = bool(user_input.get(CHARGE_FIELD_CONTINUE, False)) if multi_device else False
+
+            try:
+                days = int(raw_days)
+            except (TypeError, ValueError):
+                days = 0
+
+            try:
+                full_v = round(float(raw_volts or 0.0), 2)
+            except (TypeError, ValueError):
+                full_v = 0.0
+
+            if days < 0 or days > 365:
+                self._errors[CHARGE_FIELD_INTERVAL] = "invalid_charge_interval"
+            elif full_v < 0.0 or full_v > 160.0:
+                self._errors[CHARGE_FIELD_FULL_VOLTAGE] = "invalid_charge_full_voltage"
+            else:
+                self._options.pop(CONF_PASSWORD, None)
+                self._options.pop(imei, None)
+                if 0 < days <= 365:
+                    self._options[CHARGE_INTERVAL_PREFIX + imei] = days
+                    # 始终写入单设备键值（即使为 0.0），用于明确覆盖旧版全局电压阈值
+                    self._options[CHARGE_FULL_VOLTAGE_PREFIX + imei] = full_v
+                else:
+                    self._options.pop(CHARGE_INTERVAL_PREFIX + imei, None)
+                    self._options.pop(CHARGE_FULL_VOLTAGE_PREFIX + imei, None)
+
+                # 清理已不在账号设备列表中的陈旧充电配置键
+                for key in list(self._options):
+                    key_str = str(key)
+                    if key_str.startswith(CHARGE_INTERVAL_PREFIX) and key_str[len(CHARGE_INTERVAL_PREFIX):] not in devices:
+                        self._options.pop(key, None)
+                    elif key_str.startswith(CHARGE_FULL_VOLTAGE_PREFIX) and key_str[len(CHARGE_FULL_VOLTAGE_PREFIX):] not in devices:
+                        self._options.pop(key, None)
+
+                self._charge_modified = True
+                if continue_other:
+                    return await self.async_step_charge_select()
+                return self.async_create_entry(title="", data=self._options)
+
+        current_days = self._get_device_charge_interval(imei)
+        current_volts = self._get_device_charge_full_voltage(imei)
+
+        schema_dict = {
+            vol.Optional(CHARGE_FIELD_INTERVAL, default=current_days): NumberSelector(
+                NumberSelectorConfig(
+                    min=0,
+                    max=365,
+                    step=1,
+                    unit_of_measurement="天" if self._is_zh_language() else "days",
+                    mode=NumberSelectorMode.BOX,
+                )
+            ),
+            vol.Optional(CHARGE_FIELD_FULL_VOLTAGE, default=current_volts): NumberSelector(
+                NumberSelectorConfig(
+                    min=0.0,
+                    max=160.0,
+                    step=0.1,
+                    unit_of_measurement="V",
+                    mode=NumberSelectorMode.BOX,
+                )
+            ),
+        }
+        if multi_device:
+            schema_dict[vol.Optional(CHARGE_FIELD_CONTINUE, default=False)] = bool
+
+        return self.async_show_form(
+            step_id="charge_config",
+            data_schema=vol.Schema(schema_dict),
+            description_placeholders={"imei": imei},
+            errors=self._errors,
+        )
 
     def update_password_from_user_input(self, entry_password: str | None, user_input: dict[str, any]) -> dict[str, any]:
         """Avoid reflecting stored password in UI via sentinel replacement."""
@@ -773,7 +996,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         return substituted_used_data
 
     async def async_step_user(self, user_input=None):
-        """Handle a flow initialized by the user."""
+        """Handle general integration options."""
         self._errors = {}
         webhost = self.config_entry.data.get(CONF_WEB_HOST)
 
@@ -798,34 +1021,19 @@ class OptionsFlow(config_entries.OptionsFlow):
                         data=new_data,
                     )
 
-                updated_options = dict(self.config_entry.options)
+                # 保留已配置的单设备充电参数（charge_interval_* 与 charge_full_voltage_*）
+                updated_options = dict(self._options)
                 updated_options.pop(CONF_PASSWORD, None)
-
-                if webhost == "tuqiang123.com":
-                    charge_devices = [str(device) for device in self.config_entry.data.get(CONF_DEVICES, [])]
-                    for imei in charge_devices:
-                        value = updated_user_input.pop(
-                            imei,
-                            self.config_entry.options.get(CHARGE_INTERVAL_PREFIX + imei, 0),
-                        )
-                        self._config.pop(imei, None)
-                        updated_options.pop(imei, None)
-                        try:
-                            if isinstance(value, bool):
-                                raise ValueError
-                            days = int(value)
-                        except (TypeError, ValueError):
-                            days = 0
-                        if 0 < days <= 365:
-                            updated_options[CHARGE_INTERVAL_PREFIX + imei] = days
-                        else:
-                            updated_options.pop(CHARGE_INTERVAL_PREFIX + imei, None)
-                    for key in list(updated_options):
-                        if str(key).startswith(CHARGE_INTERVAL_PREFIX) and str(key)[len(CHARGE_INTERVAL_PREFIX):] not in charge_devices:
-                            updated_options.pop(key)
-
-                # 将表单其余选项合并进 updated_options，确保充电周期与通用选项均被保存
                 updated_options.update(updated_user_input)
+
+                if webhost in CHARGE_STATS_PLATFORMS:
+                    valid_devices = set(self._get_charge_devices())
+                    for key in list(updated_options):
+                        key_str = str(key)
+                        if key_str.startswith(CHARGE_INTERVAL_PREFIX) and key_str[len(CHARGE_INTERVAL_PREFIX):] not in valid_devices:
+                            updated_options.pop(key, None)
+                        elif key_str.startswith(CHARGE_FULL_VOLTAGE_PREFIX) and key_str[len(CHARGE_FULL_VOLTAGE_PREFIX):] not in valid_devices:
+                            updated_options.pop(key, None)
 
                 options_changed = updated_options != dict(self.config_entry.options)
                 if password_changed and not options_changed:
@@ -941,6 +1149,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                 {"value": KEY_SLEEP_MODE, "label": "sleep_mode"},
                 {"value": KEY_LOW_VOLTAGE, "label": "low_voltage"},
                 {"value": KEY_OFFLINE_REASON, "label": "offline_reason"},
+                {"value": KEY_CHARGE_DURATION, "label": "charge_duration"},
+                {"value": KEY_CHARGE_DISTANCE, "label": "charge_distance"},
             ]
             SWITCHSLIST = [
                 {"value": "open_lock", "label": "open_lock"},
@@ -991,17 +1201,6 @@ class OptionsFlow(config_entries.OptionsFlow):
                     default=self.config_entry.options.get(CONF_POSITION_DISTANCE, 0),
                 )
             ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=10000))
-            for imei in self.config_entry.data.get(CONF_DEVICES, []):
-                imei = str(imei)
-                option_schema[
-                    vol.Optional(
-                        imei,
-                        default=self.config_entry.options.get(
-                            CHARGE_INTERVAL_PREFIX + imei,
-                            self._config.get(CHARGE_INTERVAL_PREFIX + imei, 0),
-                        ),
-                    )
-                ] = vol.All(vol.Coerce(int), vol.Range(min=0, max=365))
 
         schema_dict = {
             vol.Required(CONF_PASSWORD, default=PWD_NOT_CHANGED): TextSelector(TextSelectorConfig(multiline=True)),

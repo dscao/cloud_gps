@@ -53,6 +53,9 @@ from .const import (
     CONF_UPDATE_ADDRESSDISTANCE,
     CONF_POSITION_DISTANCE,
     CHARGE_INTERVAL_PREFIX,
+    CONF_CHARGE_FULL_VOLTAGE,
+    CHARGE_FULL_VOLTAGE_PREFIX,
+    CHARGE_STATS_PLATFORMS,
     CONF_ADDRESSAPI,
     CONF_ADDRESSAPI_KEY,
     CONF_PRIVATE_KEY,
@@ -64,7 +67,7 @@ from .const import (
 )
 
 TYPE_GEOFENCE = "Geofence"
-__version__ = "2027.1.2"
+__version__ = "2027.1.4"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +85,10 @@ PLATFORM_MODULE_MAP = {
     "gps_mqtt": "gps_mqtt_data_fetcher",
 }
 
+CHARGE_SESSION_GAP_SEC = 6 * 3600    # 同一次充电会话内高电压样本最大间隔（6小时）
+CHARGE_SESSION_MOVE_KM = 0.3         # 里程增加超过该值视为已结束充电并上路骑行（km）
+CHARGE_SAVE_DELAY_SEC = 30           # 充电统计防抖写盘间隔（秒）
+
 
 async def async_setup(hass: HomeAssistant, config: Config) -> bool:
     """Set up configured cloud_gps."""
@@ -90,7 +97,7 @@ async def async_setup(hass: HomeAssistant, config: Config) -> bool:
 
 
 def _get_charge_intervals(entry, device_imei):
-    """Return validated per-device charging intervals in whole days."""
+    """Return validated per-device charging intervals in whole days (0 = disabled)."""
     intervals = {}
     for imei in device_imei:
         imei = str(imei)
@@ -107,6 +114,35 @@ def _get_charge_intervals(entry, device_imei):
         if 0 < days <= 365:
             intervals[imei] = days
     return intervals
+
+
+def _parse_full_voltage_value(raw) -> float:
+    """Validate a single full-charge voltage threshold in volts (0.0 = peak-voltage mode)."""
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        val = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return round(min(val, 160.0), 2)
+
+
+def _get_charge_full_voltages(entry, device_imei) -> dict[str, float]:
+    """Return per-device full-charge voltage thresholds (with legacy global key fallback)."""
+    legacy_default = _parse_full_voltage_value(entry.options.get(CONF_CHARGE_FULL_VOLTAGE, 0.0))
+    voltages: dict[str, float] = {}
+    for imei in device_imei:
+        imei = str(imei)
+        key = CHARGE_FULL_VOLTAGE_PREFIX + imei
+        if key in entry.options:
+            voltages[imei] = _parse_full_voltage_value(entry.options.get(key))
+        elif key in entry.data:
+            voltages[imei] = _parse_full_voltage_value(entry.data.get(key))
+        else:
+            voltages[imei] = legacy_default
+    return voltages
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -126,7 +162,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     private_key = entry.options.get(CONF_PRIVATE_KEY, "")
     position_distance = entry.options.get(CONF_POSITION_DISTANCE, 0)
     location_key = entry.unique_id
-    charge_intervals = _get_charge_intervals(entry, device_imei) if webhost == "tuqiang123.com" else {}
+
+    if webhost in CHARGE_STATS_PLATFORMS:
+        charge_intervals = _get_charge_intervals(entry, device_imei)
+        charge_full_voltages = _get_charge_full_voltages(entry, device_imei)
+    else:
+        charge_intervals = {}
+        charge_full_voltages = {}
 
     lv_config = None
     if webhost == "gps_mqtt":
@@ -179,6 +221,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         position_distance,
         charge_intervals,
         entry.entry_id,
+        charge_full_voltages,
     )
 
     await coordinator.async_refresh()
@@ -304,6 +347,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
         position_distance=0,
         charge_intervals=None,
         entry_id=None,
+        charge_full_voltages=None,
     ):
         """Initialize."""
         self._hass = hass
@@ -341,8 +385,18 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
         self._address = {}
 
         self._charge_intervals = charge_intervals or {}
+        if isinstance(charge_full_voltages, dict):
+            self._charge_full_voltages = {
+                str(k): _parse_full_voltage_value(v) for k, v in charge_full_voltages.items()
+            }
+        else:
+            fallback_v = _parse_full_voltage_value(charge_full_voltages)
+            self._charge_full_voltages = {str(k): fallback_v for k in self._charge_intervals}
         self._charge_history = {}
+        self._charge_last_events = {}
         self._charge_history_loaded = False
+        self._charge_dirty = False
+        self._charge_lock = asyncio.Lock()
         self._charge_store = (
             Store(
                 hass,
@@ -350,7 +404,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
                 key=f"{DOMAIN}_charge_stats_{self._entry_id}",
                 private=True,
             )
-            if webhost == "tuqiang123.com" and self._charge_intervals
+            if webhost in CHARGE_STATS_PLATFORMS and self._charge_intervals
             else None
         )
 
@@ -374,7 +428,9 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
             self._immediate_update_lock = asyncio.Lock()
 
     async def async_stop(self):
-        """停止底层 fetcher（取消离线巡检并立即落盘）"""
+        """停止底层 fetcher 并立即落盘充电统计数据"""
+        if self._charge_dirty:
+            await self._async_save_charge_history()
         if hasattr(self._fetcher, "async_stop"):
             await self._fetcher.async_stop()
 
@@ -421,7 +477,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
         return str(imei) in self._charge_intervals
 
     async def _async_load_charge_history(self):
-        """Load valid persisted voltage peaks once for charging statistics."""
+        """Load persisted voltage peaks and confirmed full-charge events once."""
         if self._charge_history_loaded:
             return
         if self._charge_store is None:
@@ -434,105 +490,259 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
             return
 
         self._charge_history_loaded = True
-
-        devices = stored.get("devices", {}) if isinstance(stored, dict) else {}
-        if not isinstance(devices, dict):
+        if not isinstance(stored, dict):
             return
-        for imei in self._charge_intervals:
-            samples = devices.get(imei, [])
-            if not isinstance(samples, list):
-                continue
-            valid_samples = []
-            for sample in samples:
-                if not isinstance(sample, (list, tuple)) or len(sample) != 3:
+
+        devices = stored.get("devices", {})
+        if isinstance(devices, dict):
+            for imei in self._charge_intervals:
+                samples = devices.get(imei, [])
+                if not isinstance(samples, list):
+                    continue
+                valid_samples = []
+                for sample in samples:
+                    if not isinstance(sample, (list, tuple)) or len(sample) != 3:
+                        continue
+                    try:
+                        timestamp, voltage, total_km = (float(value) for value in sample)
+                    except (TypeError, ValueError):
+                        continue
+                    if all(math.isfinite(value) for value in (timestamp, voltage, total_km)):
+                        valid_samples.append([timestamp, voltage, total_km])
+                self._charge_history[imei] = sorted(valid_samples, key=lambda sample: sample[0])
+
+        last_events = stored.get("last_charges", {})
+        if isinstance(last_events, dict):
+            for imei in self._charge_intervals:
+                ev = last_events.get(imei)
+                if not isinstance(ev, dict):
                     continue
                 try:
-                    timestamp, voltage, total_km = (float(value) for value in sample)
-                except (TypeError, ValueError):
+                    ts = float(ev["ts"])
+                    voltage = float(ev["voltage"])
+                    total_km = float(ev["total_km"])
+                    in_session = bool(ev.get("in_session", False))
+                except (KeyError, TypeError, ValueError):
                     continue
-                if all(math.isfinite(value) for value in (timestamp, voltage, total_km)):
-                    valid_samples.append([timestamp, voltage, total_km])
-            self._charge_history[imei] = sorted(valid_samples, key=lambda sample: sample[0])
+                if all(math.isfinite(v) for v in (ts, voltage, total_km)):
+                    self._charge_last_events[imei] = {
+                        "ts": ts,
+                        "voltage": voltage,
+                        "total_km": total_km,
+                        "in_session": in_session,
+                    }
+
+    def _charge_store_payload(self):
+        return {
+            "devices": self._charge_history,
+            "last_charges": self._charge_last_events,
+        }
+
+    def _schedule_save_charge_history(self):
+        if self._charge_store is None:
+            return
+        self._charge_dirty = True
+        self._charge_store.async_delay_save(self._charge_store_payload, CHARGE_SAVE_DELAY_SEC)
 
     async def _async_save_charge_history(self):
-        """Persist only sanitized charging samples in Home Assistant private storage."""
+        """Persist sanitized charging samples immediately."""
         if self._charge_store is None:
             return
         try:
-            await self._charge_store.async_save({"devices": self._charge_history})
+            await self._charge_store.async_save(self._charge_store_payload())
+            self._charge_dirty = False
         except Exception as error:
             _LOGGER.warning("Unable to save charging statistics: %s", error)
 
+    @staticmethod
+    def _is_vehicle_moving(attrs: dict) -> bool:
+        """过滤骑行中能量回收(反冲)造成的瞬时高电压毛刺。"""
+        if attrs.get("runorstop") == "运动":
+            return True
+        try:
+            speed = float(attrs.get("speed") or 0.0)
+            if math.isfinite(speed) and speed >= 2.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return False
+
     async def _async_update_charge_statistics(self, data):
-        """Add Tuqiang charging statistics using the peak voltage in each interval."""
+        """Update EV charging statistics (supports both threshold mode and peak-voltage mode).
+
+        模式 A（charge_full_voltage > 0，推荐磷酸铁锂/三元锂/铅酸）：
+          - 静止状态下电压达到满电阈值即进入/延续充电会话，持续更新结束时刻与最高电压；
+          - 电压回落低于 (阈值 - 2%滞回) 或开始骑行移动后锁定为“上次充满电基准点”；
+          - 下一次充满只要达到阈值立即覆盖旧记录，不再受“上一次电压略高”阻塞。
+        模式 B（charge_full_voltage == 0，通用自动峰值模式）：
+          - 在设定的充电周期滑动窗口内按小时记录静止最高电压；
+          - 同最高电压优先取最新时间 (voltage, timestamp)，避免多次同压充满被旧时间锁死。
+        """
         if not isinstance(data, dict) or not self._charge_intervals:
             return
-        await self._async_load_charge_history()
-        now = time.time()
-        changed = False
 
-        for imei, days in self._charge_intervals.items():
-            tracker = data.get(imei)
-            if not isinstance(tracker, dict):
-                continue
-            attrs = tracker.get("attrs")
-            if not isinstance(attrs, dict):
-                continue
-            try:
-                total_km = float(attrs.get("totalKm"))
-            except (TypeError, ValueError):
-                continue
-            if not math.isfinite(total_km):
-                continue
+        async with self._charge_lock:
+            await self._async_load_charge_history()
+            now = time.time()
+            changed = False
 
-            samples = self._charge_history.setdefault(imei, [])
-            cutoff = now - days * 24 * 60 * 60
-            retained_samples = [
-                sample for sample in samples if cutoff <= sample[0] <= now
-            ]
-            if len(retained_samples) != len(samples):
-                samples[:] = retained_samples
-                changed = True
+            for imei, days in self._charge_intervals.items():
+                full_v = self._charge_full_voltages.get(imei, 0.0)
+                hysteresis_v = max(0.5, round(full_v * 0.02, 2)) if full_v > 0 else 0.0
+                tracker = data.get(imei)
+                if not isinstance(tracker, dict):
+                    continue
+                attrs = tracker.get("attrs")
+                if not isinstance(attrs, dict):
+                    continue
+                try:
+                    total_km = float(attrs.get("totalKm"))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(total_km):
+                    continue
 
-            # 仅在里程有效(>0)且明显回退时重置历史，避免单次接口返回 0 误清记录
-            if total_km > 0 and any(sample[2] > total_km for sample in samples):
-                samples.clear()
-                changed = True
-
-            try:
-                voltage = float(attrs.get("powbatteryvoltage"))
-            except (TypeError, ValueError):
-                voltage = None
-            if voltage is not None and math.isfinite(voltage) and voltage > 0:
-                current_hour = int(now // 3600)
-                sample_index = next(
-                    (
-                        index
-                        for index, sample in enumerate(samples)
-                        if int(sample[0] // 3600) == current_hour
-                    ),
-                    None,
-                )
-                if sample_index is None:
-                    samples.append([now, voltage, total_km])
+                samples = self._charge_history.setdefault(imei, [])
+                cutoff = now - days * 86400
+                retained_samples = [
+                    sample for sample in samples if cutoff <= sample[0] <= now
+                ]
+                if len(retained_samples) != len(samples):
+                    samples[:] = retained_samples
                     changed = True
-                elif voltage > samples[sample_index][1]:
-                    samples[sample_index] = [now, voltage, total_km]
+
+                # 仅在里程有效(>0)且明显回退(>0.5km)时重置历史，避免单次接口归零误清记录
+                if total_km > 0 and any(sample[2] > total_km + 0.5 for sample in samples):
+                    samples.clear()
                     changed = True
-                if changed:
-                    samples.sort(key=lambda sample: sample[0])
 
-            if not samples:
-                continue
-            baseline = max(samples, key=lambda sample: (sample[1], -sample[0]))
+                last_ev = self._charge_last_events.get(imei)
+                if last_ev and total_km > 0 and last_ev["total_km"] > total_km + 0.5:
+                    self._charge_last_events.pop(imei, None)
+                    last_ev = None
+                    changed = True
 
-            attrs["charge_duration"] = dt_util.as_local(
-                dt_util.utc_from_timestamp(baseline[0])
-            ).strftime("%Y-%m-%d %H:%M:%S")
-            attrs["charge_distance"] = round(max(0.0, total_km - baseline[2]), 2)
+                try:
+                    voltage = float(attrs.get("powbatteryvoltage"))
+                except (TypeError, ValueError):
+                    voltage = None
+                valid_voltage = voltage is not None and math.isfinite(voltage) and voltage > 0
+                moving = self._is_vehicle_moving(attrs)
 
-        if changed:
-            await self._async_save_charge_history()
+                # 1. 记录静止状态下的每小时最高电压样本（过滤骑行中能量回收反冲尖峰）
+                if valid_voltage and not moving:
+                    current_hour = int(now // 3600)
+                    sample_index = next(
+                        (
+                            index
+                            for index, sample in enumerate(samples)
+                            if int(sample[0] // 3600) == current_hour
+                        ),
+                        None,
+                    )
+                    if sample_index is None:
+                        samples.append([now, voltage, total_km])
+                        changed = True
+                    elif voltage >= samples[sample_index][1]:
+                        # 同小时达到更高或相等峰值时刷新至最新时间
+                        samples[sample_index] = [now, voltage, total_km]
+                        changed = True
+                    if changed:
+                        samples.sort(key=lambda sample: sample[0])
+
+                attrs["charge_interval_days"] = days
+
+                # 2. 模式 A：满电电压门槛会话检测（推荐磷酸铁锂等平台电压平坦的电池）
+                if full_v > 0:
+                    # 若用户调高了满电门槛，旧缓存峰值未达新门槛则清空，避免误沿用旧点
+                    if last_ev is not None and last_ev["voltage"] < full_v:
+                        self._charge_last_events.pop(imei, None)
+                        last_ev = None
+                        changed = True
+
+                    if valid_voltage and not moving and voltage >= full_v:
+                        if (
+                            last_ev
+                            and last_ev.get("in_session")
+                            and (now - last_ev["ts"]) <= CHARGE_SESSION_GAP_SEC
+                            and abs(total_km - last_ev["total_km"]) < CHARGE_SESSION_MOVE_KM
+                        ):
+                            # 仍在同一次充满/均衡阶段：持续推进时间至接近拔枪时刻
+                            last_ev["ts"] = now
+                            last_ev["voltage"] = max(last_ev["voltage"], voltage)
+                            last_ev["total_km"] = total_km
+                        else:
+                            # 检测到新一轮充满电，立即覆盖旧基准点
+                            last_ev = {
+                                "ts": now,
+                                "voltage": voltage,
+                                "total_km": total_km,
+                                "in_session": True,
+                            }
+                            self._charge_last_events[imei] = last_ev
+                        changed = True
+                    elif last_ev and last_ev.get("in_session"):
+                        # 电压跌破滞回门槛、车辆开始骑行、或超过会话间隔 -> 锁定本次充满电结束时刻
+                        if (
+                            moving
+                            or (total_km - last_ev["total_km"]) >= CHARGE_SESSION_MOVE_KM
+                            or (valid_voltage and voltage < (full_v - hysteresis_v))
+                            or (now - last_ev["ts"]) > CHARGE_SESSION_GAP_SEC
+                        ):
+                            last_ev["in_session"] = False
+                            changed = True
+
+                    # 若刚启用满电门槛但历史小时样本中已有达标记录，自动回填最近一次达标点
+                    if last_ev is None:
+                        qualified = [s for s in samples if s[1] >= full_v]
+                        if qualified:
+                            latest_q = max(qualified, key=lambda s: s[0])
+                            last_ev = {
+                                "ts": latest_q[0],
+                                "voltage": latest_q[1],
+                                "total_km": latest_q[2],
+                                "in_session": False,
+                            }
+                            self._charge_last_events[imei] = last_ev
+                            changed = True
+
+                    attrs["charge_full_voltage"] = full_v
+                    if last_ev is not None:
+                        attrs["charge_duration"] = dt_util.as_local(
+                            dt_util.utc_from_timestamp(last_ev["ts"])
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        attrs["charge_distance"] = round(max(0.0, total_km - last_ev["total_km"]), 2)
+                        attrs["charge_peak_voltage"] = round(last_ev["voltage"], 2)
+                        attrs["charge_in_progress"] = bool(last_ev.get("in_session", False))
+                        attrs["charge_mode"] = "充电中(达满电阈值)" if last_ev.get("in_session") else "满电阈值检测"
+                    else:
+                        attrs["charge_duration"] = None
+                        attrs["charge_distance"] = None
+                        attrs["charge_peak_voltage"] = None
+                        attrs["charge_in_progress"] = False
+                        attrs["charge_mode"] = "等待首次充满"
+
+                # 3. 模式 B：通用窗口峰值模式（未设满电阈值时，同最高电压取最新时间）
+                else:
+                    attrs["charge_full_voltage"] = 0.0
+                    attrs["charge_in_progress"] = False
+                    if not samples:
+                        attrs["charge_duration"] = None
+                        attrs["charge_distance"] = None
+                        attrs["charge_peak_voltage"] = None
+                        attrs["charge_mode"] = "等待采样"
+                        continue
+
+                    baseline = max(samples, key=lambda sample: (sample[1], sample[0]))
+                    attrs["charge_duration"] = dt_util.as_local(
+                        dt_util.utc_from_timestamp(baseline[0])
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                    attrs["charge_distance"] = round(max(0.0, total_km - baseline[2]), 2)
+                    attrs["charge_peak_voltage"] = round(baseline[1], 2)
+                    attrs["charge_mode"] = "窗口峰值估算"
+
+            if changed:
+                self._schedule_save_charge_history()
 
     async def async_handle_external_update(self, imei: str, new_device_data: dict):
         """Handle an immediate update pushed from the MQTT data fetcher."""
@@ -541,6 +751,8 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
             if self.data is None:
                 self.data = {}
             self.data[imei] = new_device_data
+            if self._webhost in CHARGE_STATS_PLATFORMS and self._charge_intervals:
+                await self._async_update_charge_statistics({imei: self.data[imei]})
             await self._enrich_device_entry(imei, self.data[imei])
             self.async_set_updated_data(dict(self.data))
 
@@ -549,7 +761,7 @@ class CloudDataUpdateCoordinator(DataUpdateCoordinator):
         try:
             async with timeout(self.timeout_second):
                 data = await self._fetcher.get_data()
-                if self._webhost == "tuqiang123.com":
+                if self._webhost in CHARGE_STATS_PLATFORMS and self._charge_intervals:
                     await self._async_update_charge_statistics(data)
                 _LOGGER.debug("%s update_data: %s", self.device_imei, data)
 

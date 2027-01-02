@@ -23,7 +23,10 @@
   },
   "options": {
     "error": {
-      "invalid_low_volt_recover": "恢复电压必须高于欠压保护阈值（或填 0 使用自动滞回）"
+      "invalid_low_volt_recover": "恢复电压必须高于欠压保护阈值（或填 0 使用自动滞回）",
+      "invalid_device": "未找到所选设备，请重新选择。",
+      "invalid_charge_interval": "充电周期必须在 0 到 365 天之间。",
+      "invalid_charge_full_voltage": "满电电压阈值必须在 0 到 160V 之间。"
     },
     "step": {
       "user": {
@@ -46,7 +49,36 @@
           "low_volt_recover": "欠压恢复电压（V，0=自动在阈值上浮约5%）",
           "low_volt_flymode": "欠压保护时开启飞行模式断4G（开启前请先关闭DTU平台无网自动重启）"
         },
-        "description": "更多设置，座标系：途强/中移行车卫士/gps_mqtt-WGS84，高德/优驾/哈啰/小牛-国测局。途强在线：每个 IMEI 输入框填写预计充电周期（天），大于 0 后自动创建充电统计实体，0 关闭。"
+        "description": "更多设置，座标系：途强/中移行车卫士/gps_mqtt-WGS84，高德/优驾/哈啰/小牛-国测局。如需设置电动车充电周期与满电电压，请返回上一级菜单进入「单设备充电统计设置」。"
+      },
+      "init": {
+        "title": "云平台GPS 选项配置",
+        "description": "请选择要调整的设置项。单设备充电统计支持按不同 IMEI 分别配置充电周期与满电电压阈值。",
+        "menu_options": {
+          "user": "通用设置（设备启用、传感器、开关、地图、位置过滤等）",
+          "charge_select": "单设备充电统计设置（按 IMEI 分别配置周期与满电电压）"
+        }
+      },
+      "charge_select": {
+        "title": "选择要配置充电统计的设备",
+        "description": "不同车辆可使用不同的电池规格与满电电压阈值；燃油车或无需统计的设备请将充电周期设为 0。",
+        "data": {
+          "charge_target_imei": "设备列表 (IMEI / 主题)"
+        }
+      },
+      "charge_config": {
+        "title": "单设备充电统计配置",
+        "description": "当前配置设备：**{imei}**\n\n• **燃油车 / 无需统计**：将「预计充电周期」设为 **0**（保存后自动清理该设备的充电统计实体）。\n• **满电电压阈值参考**：16串磷酸铁锂(40135) `55.5~56.0V`｜20串铁锂 `69.5~70.5V`｜13串三元锂 `53.5V`｜17串三元锂 `69.5V`｜48V铅酸 `55.5V`｜填 `0` 则按窗口最高电压自动估算。",
+        "data": {
+          "charge_interval": "预计充电周期（天）",
+          "charge_full_voltage": "满电判定电压阈值（V）",
+          "continue_other": "保存当前设备后，继续配置其他设备"
+        },
+        "data_description": {
+          "charge_interval": "建议填略大于平时最长充电间隔的天数（例如 3~5 天一充填 7）；燃油车或关闭请填 0。",
+          "charge_full_voltage": "静止电压达到此值即判定充满并重置骑行里程，通常比充电器最高压低约 2V；填 0 使用窗口峰值模式。",
+          "continue_other": "勾选后返回设备列表继续修改其他 IMEI；不勾选则直接保存所有修改并生效。"
+        }
       }
     }
   },
@@ -520,7 +552,24 @@
         }
       },
       "charge_duration": {
-        "name": "上次充满电时间"
+        "name": "上次充满电时间",
+        "state_attributes": {
+          "charge_mode": {
+            "name": "判定模式"
+          },
+          "charge_peak_voltage": {
+            "name": "本次充满峰值电压(V)"
+          },
+          "charge_full_voltage": {
+            "name": "满电判定阈值(V)"
+          },
+          "charge_in_progress": {
+            "name": "正在充满/均衡阶段"
+          },
+          "charge_interval_days": {
+            "name": "充电周期窗口(天)"
+          }
+        }
       },
       "charge_distance": {
         "name": "距上次充满电行驶距离",

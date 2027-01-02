@@ -41,6 +41,7 @@ from .const import (
     KEY_YEAR_DIS,
     KEY_CHARGE_DURATION,
     KEY_CHARGE_DISTANCE,
+    CHARGE_STATS_PLATFORMS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -200,12 +201,12 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     webhost = config_entry.data[CONF_WEB_HOST]
     enabled_sensors = [s for s in config_entry.options.get(CONF_SENSORS, []) if s in SENSOR_TYPES_KEYS]
 
-    entity_registry = er.async_get(hass) if webhost == "tuqiang123.com" else None
+    entity_registry = er.async_get(hass) if webhost in CHARGE_STATS_PLATFORMS else None
 
     for coordinatordata in coordinator.data:
         sensors = []
         charge_tracking_enabled = (
-            webhost == "tuqiang123.com"
+            webhost in CHARGE_STATS_PLATFORMS
             and coordinator.charge_tracking_enabled(coordinatordata)
         )
         device_sensors = [
@@ -371,7 +372,14 @@ class CloudGPSSensorEntity(CoordinatorEntity, SensorEntity):
             self._state = self._numeric_state(attrs.get("charge_distance"))
 
         if key == KEY_CHARGE_DURATION:
-            self._attrs = {}
+            # 不写入每秒变化的 querytime，仅保留低频变化的充电诊断属性，避免 recorder 刷盘
+            self._attrs = {
+                "charge_mode": attrs.get("charge_mode"),
+                "charge_interval_days": attrs.get("charge_interval_days"),
+                "charge_full_voltage": attrs.get("charge_full_voltage"),
+                "charge_peak_voltage": attrs.get("charge_peak_voltage"),
+                "charge_in_progress": attrs.get("charge_in_progress"),
+            }
             return
 
         extra = {"querytime": attrs.get("querytime")}

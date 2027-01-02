@@ -9,7 +9,7 @@ REQUIRED_FILES = [
     "translations/en.json",
     "translations/zh-Hans.json",
 ]
-VERSION = "2027.1.1"
+VERSION = "2027.1.4"
 ISSUE_URL = "https://github.com/dscao/cloud_gps/issues"
 
 STARTUP = """
@@ -48,6 +48,9 @@ CONF_MAP_BD_LNG = "map_bd_lng"
 CONF_UPDATE_ADDRESSDISTANCE = "address_distance"
 CONF_POSITION_DISTANCE = "position_distance"
 CHARGE_INTERVAL_PREFIX = "charge_interval_"
+CONF_CHARGE_FULL_VOLTAGE = "charge_full_voltage"
+CHARGE_FULL_VOLTAGE_PREFIX = "charge_full_voltage_"
+CHARGE_STATS_PLATFORMS = ("tuqiang123.com", "gps_mqtt")
 CONF_ADDRESSAPI = "addressapi"
 CONF_ADDRESSAPI_KEY = "api_key"
 CONF_PRIVATE_KEY = "private_key"

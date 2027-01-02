@@ -23,7 +23,10 @@
   },
   "options": {
     "error": {
-      "invalid_low_volt_recover": "Recovery voltage must be higher than the low-voltage cutoff (or set to 0 for automatic hysteresis)."
+      "invalid_low_volt_recover": "Recovery voltage must be higher than the low-voltage cutoff (or set to 0 for automatic hysteresis).",
+      "invalid_device": "Selected device was not found. Please try again.",
+      "invalid_charge_interval": "Charging interval must be between 0 and 365 days.",
+      "invalid_charge_full_voltage": "Full-charge voltage threshold must be between 0 and 160 V."
     },
     "step": {
       "user": {
@@ -46,7 +49,36 @@
           "low_volt_recover": "Low-voltage recovery (V, 0=auto +5% hysteresis)",
           "low_volt_flymode": "Enable airplane mode on low-voltage sleep (disable DTU offline auto-reboot first)"
         },
-        "description": "More settings, coordinate system: Tuqiang/CMOBD/gps_mqtt-WGS84, Gaode/GoodDriver/Hello/Niu-GCJ02. Tuqiang: enter an expected charging interval in days for each IMEI; a value above 0 automatically creates charging-statistics entities, while 0 disables them."
+        "description": "General settings. Coordinate systems: Tuqiang/CMOBD/gps_mqtt-WGS84, Gaode/GoodDriver/Hello/Niu-GCJ02. To configure EV charging intervals and full-charge voltages, go back and open 'Per-device charging statistics'."
+      },
+      "init": {
+        "title": "Cloud GPS Options",
+        "description": "Choose what to configure. Per-device charging statistics allow independent intervals and full-charge voltages for each IMEI.",
+        "menu_options": {
+          "user": "General settings (devices, sensors, switches, map, position filter, etc.)",
+          "charge_select": "Per-device charging statistics (configure interval & full voltage per IMEI)"
+        }
+      },
+      "charge_select": {
+        "title": "Select device for charging statistics",
+        "description": "Each IMEI can use its own battery full-charge voltage and charging interval. Set interval to 0 for fuel vehicles.",
+        "data": {
+          "charge_target_imei": "Device (IMEI / Topic)"
+        }
+      },
+      "charge_config": {
+        "title": "Per-Device Charging Configuration",
+        "description": "Configuring device: **{imei}**\n\n• **Fuel vehicles / disable**: Set charging interval to **0** (automatically removes charging entities for this IMEI).\n• **Full-charge voltage reference**: 16S LiFePO4 `55.5-56.0V` | 20S LiFePO4 `69.5-70.5V` | 13S NMC `53.5V` | 17S NMC `69.5V` | 48V Lead-Acid `55.5V` | `0` = auto peak-voltage mode.",
+        "data": {
+          "charge_interval": "Expected charging interval (days)",
+          "charge_full_voltage": "Full-charge voltage threshold (V)",
+          "continue_other": "Continue configuring another device after this one"
+        },
+        "data_description": {
+          "charge_interval": "Set slightly longer than your typical max days between charges (e.g. 7); set 0 to disable / for fuel vehicles.",
+          "charge_full_voltage": "Resting voltage >= this value detects a full charge (~2V below charger peak); set 0 for auto peak mode.",
+          "continue_other": "Check to return to the device list and edit another IMEI; leave unchecked to save all changes now."
+        }
       }
     }
   },
@@ -528,7 +560,24 @@
         }
       },
       "charge_duration": {
-        "name": "Last full charge time"
+        "name": "Last full charge time",
+        "state_attributes": {
+          "charge_mode": {
+            "name": "Detection Mode"
+          },
+          "charge_peak_voltage": {
+            "name": "Peak Charge Voltage (V)"
+          },
+          "charge_full_voltage": {
+            "name": "Full-Charge Threshold (V)"
+          },
+          "charge_in_progress": {
+            "name": "Charging / Balancing"
+          },
+          "charge_interval_days": {
+            "name": "Charging Window (days)"
+          }
+        }
       },
       "charge_distance": {
         "name": "Distance driven since last full charge",
